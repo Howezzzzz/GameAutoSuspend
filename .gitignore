@@ -1,0 +1,23 @@
+# 构建产物
+*.exe
+*.obj
+*.res
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+
+# 本地设置
+native_config.ini
+*.log
+
+# 图标由 assets/*.b64 在构建时解码生成
+assets/logo.ico
+assets/logo.png
+assets/logo_small.png
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
