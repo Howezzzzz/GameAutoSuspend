@@ -1,0 +1,7 @@
+// GameAutoSuspend 资源文件
+// 图标：logo.ico（16/24/32/48/64/128/256 多尺寸）
+#include <winres.h>
+
+#define IDI_APPICON 101
+
+IDI_APPICON ICON "assets\\logo.ico"
