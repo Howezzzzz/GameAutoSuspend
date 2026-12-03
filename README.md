@@ -59,6 +59,7 @@ legacy/                        早期 .NET 9 / WinForms 版本（历史留存，
 | `--force-theme=dark\|light` | 强制配色，不读写系统主题 |
 | `--force-hover=scrollbar` | 强制滚动条覆盖层按悬停态绘制 |
 | `WM_APP+100` | 运行中切换主题，`wParam` 0=light / 1=dark |
+| `WM_APP+101` | 模拟跨屏 DPI 变化，`wParam` = 新 DPI（无指针，便于后台验证） |
 
 ## 已知限制
 
