@@ -44,7 +44,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          run: |
+        run: |
           $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
           if (-not $tag) { throw 'Release tag is empty' }
           # 若平台未展开 default 里的 ${{ github.run_number }}，就自己拼一个合法 tag
@@ -54,22 +54,22 @@ jobs:
 
       - name: Create or update release
         shell: pwsh
-          env:
-            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-            TAG_NAME: ${{ env.TAG_NAME }}
-            run: |
-            $asset = 'GameAutoSuspendNative.exe'
-            gh release view $env:TAG_NAME 2>$null
-            if ($LASTEXITCODE -eq 0) {
-              gh release upload $env:TAG_NAME $asset --clobber
-            } else {
-              gh release create $env:TAG_NAME $asset --generate-notes --title "GameAutoSuspend Native $($env:TAG_NAME)"
-            }
-            if ($LASTEXITCODE -ne 0) { throw 'gh release create/upload failed' }
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ env.TAG_NAME }}
+        run: |
+          $asset = 'GameAutoSuspendNative.exe'
+          gh release view $env:TAG_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG_NAME $asset --clobber
+          } else {
+            gh release create $env:TAG_NAME $asset --generate-notes --title "GameAutoSuspend Native $($env:TAG_NAME)"
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create/upload failed' }
 
-            - name: Show release
-            shell: pwsh
-            env:
-              GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-              TAG_NAME: ${{ env.TAG_NAME }}
-              run: gh release view $env:TAG_NAME
+      - name: Show release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ env.TAG_NAME }}
+        run: gh release view $env:TAG_NAME
