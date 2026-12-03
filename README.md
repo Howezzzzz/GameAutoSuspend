@@ -45,7 +45,6 @@ GameAutoSuspendNative.exe.manifest   requireAdministrator
 build_native.bat               一键编译脚本（含图标解码）
 assets/                        图标（base64 文本）+ 生成脚本
 docs/DESIGN_SPEC.md            界面设计规范
-legacy/                        早期 .NET 9 / WinForms 版本（历史留存，不再维护）
 ```
 
 ## 测试开关
