@@ -21,3 +21,7 @@ assets/logo_small.png
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Local-only workspace (QA evidence, tools, build artifacts, handoff)
+internal/
+README_NATIVE.md
