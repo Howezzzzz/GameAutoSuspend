@@ -80,6 +80,7 @@
 #define IDC_BTN_UNBIND 217
 #define IDC_CHK_TASKBAR 218
 #define IDC_BTN_PICK   219
+#define IDC_THEME_SEG     230   // 主题分段滑块（220/221 已被滚动条覆盖窗占用）
 #define IDC_SBOVERLAY0 220   // 滚动条覆盖子窗口（进程树）
 #define IDC_SBOVERLAY1 221   // 滚动条覆盖子窗口（消息框）
 #define IDC_HINT       300
@@ -294,10 +295,49 @@ static COLORREF BlendColor(COLORREF a, COLORREF b, int pct)
 // 测试专用开关：--force-theme=dark|light 覆盖配色来源，**不读写注册表**，
 // 这样后台自测切明暗时不会闪到用户的整个桌面。生产路径（自动适配系统）保持不动。
 // -1 = 跟随系统（默认），0 = 强制深色，1 = 强制浅色
+static void RefreshTheme();                        // 定义见主题一节
+static void SetInt(const wchar_t* key, int val);   // 定义见配置一节
 static int g_forceTheme = -1;
 static bool g_offscreen = false;      // --offscreen：启动即移到 -32000，且永不回可见区
 static bool g_noHooks = false;        // --no-hooks：不装 WH_MOUSE_LL 全局鼠标钩子
 static bool g_forceHover = false;     // --force-hover=scrollbar：强制悬停配色（不依赖真实鼠标）
+static bool g_themeFromCmd = false;   // 命令行给了 --force-theme → 忽略配置文件里的 ThemeMode
+
+// 主题三态模式：0=跟随系统（默认）1=浅色 2=深色。
+// 与 g_forceTheme 的映射：0→-1（auto，LoadThemeColors 读注册表）
+//                          1→ 1（浅色） 2→ 0（深色）
+static int g_themeMode = 0;
+static HWND hThemeSeg = nullptr;      // 主题分段滑块（自绘子控件）
+static int  g_segHover = -1;          // 悬停段：-1=无，0=浅色 1=深色 2=跟随系统
+static int  g_segAnimX = -1;          // 滑块左边缘（客户区像素，-1=待初始化）
+static int  g_segAnimW = -1;          // 滑块宽度（客户区像素）
+
+// 段顺序 0=浅色 1=深色 2=跟随系统 ↔ g_themeMode 1/2/0
+static int ThemeSegIndex(int mode) { return (mode == 1) ? 0 : (mode == 2 ? 1 : 2); }
+static void StartThemeSegAnim();      // 定义见分段滑块一节
+
+static int ThemeModeToForce(int m)
+{
+    switch (m) {
+    case 1:  return 1;    // 浅色
+    case 2:  return 0;    // 深色
+    default: return -1;   // 跟随系统
+    }
+}
+static void ApplyThemeMode() { g_forceTheme = ThemeModeToForce(g_themeMode); }
+
+// 统一入口：设模式 → 映射 g_forceTheme → 整窗重刷 → 按钮选中态 → 持久化
+static void SetThemeMode(int mode)
+{
+    if (mode < 0 || mode > 2) mode = 0;
+    g_themeMode = mode;
+    ApplyThemeMode();
+    RefreshTheme();
+    StartThemeSegAnim();                 // 滑块插值滑到目标段
+    if (hThemeSeg) InvalidateRect(hThemeSeg, nullptr, TRUE);
+    SetInt(L"ThemeMode", g_themeMode);   // 持久化（独立写，不动 SaveSettingsFromUi）
+}
+
 
 static void ApplyProcessColorMode();   // 定义见下方「深色滚动条」一节
 
@@ -1387,17 +1427,19 @@ static void DrawButton(const DRAWITEMSTRUCT* d)
         return;
     }
 
-    COLORREF bg, fg;
+    COLORREF bg, fg, border;
     if (primary) {
         bg = pressed ? g_accentPress : (hot ? g_accentHover : g_accent);
         fg = RGB(255, 255, 255);
+        border = bg;
     } else {
         bg = pressed ? g_btnPress : (hot ? g_btnHover : g_btnBg);
         fg = g_text;
+        border = g_border;
     }
 
     RECT rc = d->rcItem;
-    FillRoundRect(d->hDC, rc, Scale(R_BTN), bg, primary ? bg : g_border);
+    FillRoundRect(d->hDC, rc, Scale(R_BTN), bg, border);
 
     SetBkMode(d->hDC, TRANSPARENT);
     SetTextColor(d->hDC, fg);
@@ -1649,6 +1691,194 @@ static void EnsureScrollbarPainted(HWND h)
     if (now != track && now != thumb)
         PaintScrollbarOverride(hdc, h, w, ht);
     ReleaseDC(h, hdc);
+}
+
+// ---------- 主题分段滑块（v1.15） ----------
+// 一个自绘子控件：圆角容器 + 三段（浅色 / 深色 / 跟随系统）+ 强调色胶囊滑块。
+// 滑块用 WM_TIMER 插值动画滑到目标段；点击段直接 SetThemeMode。
+// 选中态由"滑块位置"表达，不再使用三个 BUTTON 子控件的 selected 属性。
+static void ThemeSegRects(HWND h, RECT segs[3])
+{
+    RECT rc; GetClientRect(h, &rc);
+    int w = rc.right - rc.left, hh = rc.bottom - rc.top;
+    if (w <= 0 || hh <= 0) {
+        segs[0] = segs[1] = segs[2] = { 0, 0, 0, 0 };
+        return;
+    }
+    // 按 64:64:108 分配（跟随系统段取"剩余宽度"= 236-64-64 = 108）。
+    // 注意：设计文档里的 92 是旧值，实际 w2 = w - w0 - w1 = 108/236，
+    // 别按 92 反推段中心（会差 17.5px）。
+    int w0 = MulDiv(w, 64, 236), w1 = MulDiv(w, 64, 236);
+    int w2 = w - w0 - w1;
+    segs[0] = { 0, 0, w0, hh };
+    segs[1] = { w0, 0, w0 + w1, hh };
+    segs[2] = { w0 + w1, 0, w0 + w1 + w2, hh };
+}
+
+void StartThemeSegAnim()
+{
+    if (hThemeSeg) SetTimer(hThemeSeg, 1, 16, nullptr);   // 推进到目标即停
+}
+
+static void PaintThemeSeg(HDC hdc, HWND h)
+{
+    RECT rc; GetClientRect(h, &rc);
+    int w = rc.right - rc.left, hh = rc.bottom - rc.top;
+    if (!hdc || w <= 2 || hh <= 2) return;
+    RECT segs[3]; ThemeSegRects(h, segs);
+    int toIdx = ThemeSegIndex(g_themeMode);
+
+    // 容器：卡片底 + 1px 控件描边，圆角与按钮一致
+    FillRoundRect(hdc, rc, Scale(R_BTN), g_card, g_border);
+
+    int pad = Scale(3); if (pad < 1) pad = 1;
+
+    // 悬停段提亮（仅未选中段；GDI 无 alpha，用混合色等效约 12% 叠加）。
+    // 必须画成**与滑块胶囊同款的圆角胶囊**（同 pad 内缩、同 Scale(R_BTN) 圆角）：
+    // 早先用 FillRect 整段填充，悬停高亮成了直角色块，与圆角容器/圆角滑块
+    // 风格冲突（用户反馈"跟随鼠标的阴影是直角的"）。内缩后也不会顶到容器边缘，
+    // 段与段的接缝处同样不会露出直角。
+    if (g_segHover >= 0 && g_segHover < 3 && g_segHover != toIdx) {
+        RECT hrc = { segs[g_segHover].left + pad, pad, segs[g_segHover].right - pad, hh - pad };
+        COLORREF hoverColor = BlendColor(g_card, g_textDim, 12);
+        if (hrc.right > hrc.left && hrc.bottom > hrc.top)
+            FillRoundRect(hdc, hrc, Scale(R_BTN), hoverColor, hoverColor);
+    }
+
+    // 滑块（动画推进由 WM_TIMER 改 g_segAnimX/g_segAnimW）
+    RECT target = segs[toIdx];
+    if (g_segAnimX < 0 || g_segAnimX > w) {
+        g_segAnimX = target.left;
+        g_segAnimW = target.right - target.left;
+    }
+    RECT thumb = { g_segAnimX + pad, pad, g_segAnimX + g_segAnimW - pad, hh - pad };
+    if (thumb.right > thumb.left && thumb.bottom > thumb.top)
+        FillRoundRect(hdc, thumb, Scale(R_BTN), g_accent, g_accent);
+
+    // 三段文字：滑块当前覆盖的段用白字，其余用 g_textDim（深浅两套配色都成立）
+    int thumbMid = g_segAnimX + g_segAnimW / 2;
+    SetBkMode(hdc, TRANSPARENT);
+    HFONT f = g_fontSmall;
+    HGDIOBJ of = f ? SelectObject(hdc, f) : nullptr;
+    const wchar_t* labels[3] = { L"浅色", L"深色", L"跟随系统" };
+    for (int i = 0; i < 3; ++i) {
+        bool under = (thumbMid >= segs[i].left && thumbMid < segs[i].right);
+        SetTextColor(hdc, under ? RGB(255, 255, 255) : g_textDim);
+        DrawTextW(hdc, labels[i], -1, &segs[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (of) SelectObject(hdc, of);
+}
+
+static LRESULT CALLBACK ThemeSegProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SIZE:
+        // DEF-SEG-01：尺寸变化（DPI 缩放 / 布局变化）时胶囊缓存必须重算。
+        // g_segAnimX/g_segAnimW 是客户区像素，模块窗口被 ScaleChildProc 放大后
+        // 缓存仍是旧像素 → 胶囊停在旧坐标、视觉落到隔壁段（高度走 rect 推导所以正常）。
+        // 直接重定位到当前 ThemeSegIndex 对应段（跳过动画，终点精确对齐段中心），
+        // 任何尺寸来源（WM_SIZE 必经）都被覆盖，且统一走 ThemeSegRects 同一套公式。
+        {
+            RECT segs[3]; ThemeSegRects(h, segs);
+            RECT target = segs[ThemeSegIndex(g_themeMode)];
+            g_segAnimX = target.left;
+            g_segAnimW = target.right - target.left;
+            KillTimer(h, 1);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(h, &ps);
+        PaintThemeSeg(hdc, h);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_PRINT:
+    case WM_PRINTCLIENT: {
+        // 后台取证（PrintWindow）：画最终状态
+        HDC hdc = (HDC)wParam;
+        if (hdc) PaintThemeSeg(hdc, h);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        // 只有真实鼠标在窗口内时才注册 LEAVE 追踪。
+        // 消息驱动（测试用 WM_MOUSEMOVE 坐标消息）时真实鼠标并不在窗口上，
+        // 若照常 TrackMouseEvent(TME_LEAVE)，系统会立刻补一发 WM_MOUSELEAVE
+        // 把刚设置的悬停态清掉（悬停高亮永远画不出来）。
+        POINT cpt;
+        RECT wrc;
+        if (GetCursorPos(&cpt) && GetWindowRect(h, &wrc) && PtInRect(&wrc, cpt)) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&tme);
+        }
+        int x = (int)(short)LOWORD(lParam);
+        RECT segs[3]; ThemeSegRects(h, segs);
+        int idx = -1;
+        for (int i = 0; i < 3; ++i)
+            if (x >= segs[i].left && x < segs[i].right) { idx = i; break; }
+        if (idx != g_segHover) {
+            g_segHover = idx;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE: {
+        // 真实鼠标已离开才清悬停（防御：消息驱动场景若被误发 LEAVE 也不清）
+        POINT cpt;
+        RECT wrc;
+        if (GetCursorPos(&cpt) && GetWindowRect(h, &wrc) && PtInRect(&wrc, cpt))
+            return 0;
+        if (g_segHover != -1) {
+            g_segHover = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int x = (int)(short)LOWORD(lParam);
+        RECT segs[3]; ThemeSegRects(h, segs);
+        static const int kMode[3] = { 1, 2, 0 };   // 段 0=浅色 1=深色 2=跟随系统 → 主题模式
+        for (int i = 0; i < 3; ++i) {
+            if (x >= segs[i].left && x < segs[i].right) {
+                SetThemeMode(kMode[i]);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (wParam == 1) {
+            RECT segs[3]; ThemeSegRects(h, segs);
+            RECT target = segs[ThemeSegIndex(g_themeMode)];
+            if (g_segAnimX < 0 || g_segAnimX > (segs[2].right)) {
+                g_segAnimX = target.left;
+                g_segAnimW = target.right - target.left;
+            }
+            int dx = target.left - g_segAnimX;
+            int dw = (target.right - target.left) - g_segAnimW;
+            int adx = dx < 0 ? -dx : dx;
+            int adw = dw < 0 ? -dw : dw;
+            if (adx <= 2 && adw <= 2) {
+                g_segAnimX = target.left;
+                g_segAnimW = target.right - target.left;
+                KillTimer(h, 1);                      // 到位即停，空闲零绘制
+            } else {
+                // 16ms/帧、步进 1/4 剩余距离 → 约 100-180ms 到位
+                int stepX = dx / 4, stepW = dw / 4;
+                if (stepX == 0 && dx != 0) stepX = (dx > 0 ? 1 : -1);
+                if (stepW == 0 && dw != 0) stepW = (dw > 0 ? 1 : -1);
+                g_segAnimX += stepX;
+                g_segAnimW += stepW;
+            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    }
+    return DefWindowProcW(h, msg, wParam, lParam);
 }
 
 // ---------- 覆盖子窗口（v1.13 方案 A） ----------
@@ -1939,10 +2169,8 @@ static LRESULT CALLBACK FluentCtlProc(HWND h, UINT msg, WPARAM wParam, LPARAM lP
         // 后台打印：先把控件自身内容画进传入的 DC，再补描边环与深色滚动条。
         // 这样 PrintWindow 抓到的画面与真实屏幕一致，视觉验证不必把窗口摆到前台。
         LRESULT r = CallWindowProcW(old, h, msg, wParam, lParam);
-        UINT flags = (UINT)lParam;
         HDC hdc = (HDC)wParam;
-        if (hdc && (msg == WM_PRINTCLIENT || (flags & PRF_NONCLIENT)))
-            DrawCtlBorderTo(hdc, h);
+        if (hdc) DrawCtlBorderTo(hdc, h);   // PrintWindow(...,0) 会带 flags=0，不能按位过滤
         return r;
     }
     case WM_NCPAINT: {
@@ -2138,7 +2366,12 @@ static void BuildUi(HWND hwnd)
     const int col2L = L + colW + GAP_COL;        // 右列左边界
 
     // ---------- 页头 ----------
-    MakeStatic(hwnd, L"游影小憩", L, 22, W, 34, g_fontTitle, false);
+    // 右上角主题分段滑块（浅色 / 深色 / 跟随系统，一个整体模块），标题 static 收窄避免重叠
+    const int segW = 236, segH = 32;
+    hThemeSeg = CreateWindowExW(0, L"GASThemeSeg", L"",
+        WS_CHILD | WS_VISIBLE, Scale(R - segW), Scale(22), Scale(segW), Scale(segH),
+        hwnd, (HMENU)(INT_PTR)IDC_THEME_SEG, g_hInst, nullptr);
+    MakeStatic(hwnd, L"游影小憩", L, 22, W - segW - 16, 34, g_fontTitle, false);
     MakeStatic(hwnd, L"进程级冻结 · 失焦自动挂起 · Ctrl+Alt+U 紧急解冻",
         L, 58, W, H_LABEL, g_fontSmall, true);
 
@@ -2226,6 +2459,7 @@ static void BuildUi(HWND hwnd)
     TagFontType(hMsg, g_fontBody);
     MakeFluentCtl(hMsg);
     // 覆盖子窗口：必须在 MakeFluentCtl / 布局都完成之后再建，位置依赖最终控件矩形
+    StartThemeSegAnim();  // 滑块按当前模式定位（首次即到位）
     CreateScrollbarOverlays(hwnd);
 
     // 两个带滚动条的控件在装好子类过程之后再挂滚动条主题：
@@ -2392,9 +2626,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DrawCtlBorder(hMsg);
         return 0;
 
-    case WM_APP + 100: {          // 测试用：运行中切主题（wParam 0=light / 1=dark），不读写注册表
-        g_forceTheme = (wParam == 0) ? 1 : 0;
-        RefreshTheme();
+    case WM_APP + 100: {          // 测试用：wParam 0=浅色 / 1=深色 / 2=跟随系统，不读写注册表
+        SetThemeMode((wParam == 0) ? 1 : (wParam == 1 ? 2 : 0));
         return 0;
     }
 
@@ -2427,7 +2660,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SaveDC(hdc);
             SetViewportOrgEx(hdc, pt.x, pt.y, nullptr);
             IntersectClipRect(hdc, 0, 0, cw, chh);
-            PrintWindow(c, hdc, 0);
+            // 控件内容（owner-draw 按钮会经 WM_DRAWITEM 回到父窗口画进同一 DC）
+            SendMessageW(c, WM_PRINTCLIENT, (WPARAM)hdc, PRF_CLIENT);
+            // Fluent 控件补描边环（静态文本没有环）
+            if (g_fluentCtls.count(c)) DrawCtlBorderTo(hdc, c);
             RestoreDC(hdc, -1);
         }
         return 0;
@@ -2690,7 +2926,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
         if (wcsstr(lpCmdLine, L"--offscreen")) g_offscreen = true;     // 自动化验证：窗口永不进可见区
         if (wcsstr(lpCmdLine, L"--no-hooks")) g_noHooks = true;        // 不装全局鼠标钩子
         if (wcsstr(lpCmdLine, L"--force-hover=scrollbar")) g_forceHover = true;
+        g_themeFromCmd = (wcsstr(lpCmdLine, L"--force-theme") != nullptr);
     }
+
+    // 主题模式：命令行 --force-theme 优先；否则读配置 ThemeMode（0 跟随 / 1 浅色 / 2 深色）
+    if (g_themeFromCmd) {
+        g_themeMode = (g_forceTheme == 0) ? 2 : (g_forceTheme == 1 ? 1 : 0);
+    } else {
+        int m = GetInt(L"ThemeMode", 0);
+        if (m < 0 || m > 2) m = 0;
+        g_themeMode = m;
+    }
+    ApplyThemeMode();
 
     // 取系统 DPI（PMv2 下为主显示器 DPI），供 InitTheme / CreateFonts 使用
     HDC hdcScreen = GetDC(nullptr);
@@ -2709,6 +2956,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
             L"GameAutoSuspend", MB_ICONERROR);
         return 1;
     }
+
+    WNDCLASSEXW wcSeg = {};
+    wcSeg.cbSize = sizeof(wcSeg);
+    wcSeg.lpfnWndProc = ThemeSegProc;
+    wcSeg.hInstance = hInst;
+    wcSeg.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wcSeg.lpszClassName = L"GASThemeSeg";
+    RegisterClassExW(&wcSeg);
 
     WNDCLASSEXW wcOverlay = {};
     wcOverlay.cbSize = sizeof(wcOverlay);
