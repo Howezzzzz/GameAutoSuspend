@@ -8,7 +8,7 @@ on:
       tag:
         description: 'Release tag to create or update'
         required: true
-        default: manual-${{ github.run_number }}
+        default: manual
 
 permissions:
   contents: write
@@ -47,7 +47,7 @@ jobs:
         run: |
           $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
           if (-not $tag) { throw 'Release tag is empty' }
-          # 若平台未展开 default 里的 ${{ github.run_number }}，就自己拼一个合法 tag
+          # 若手动触发未指定合法 tag，就自己拼一个
           if ($tag -match '[\$\{\}\s]') { $tag = "manual-$env:GITHUB_RUN_NUMBER" }
           "TAG_NAME=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
           Write-Host "Release tag: $tag"
