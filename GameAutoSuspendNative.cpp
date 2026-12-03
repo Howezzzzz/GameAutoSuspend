@@ -247,7 +247,11 @@ static void TagFontType(HWND h, HFONT font)
     if (font == g_fontTitle) type = 0;
     else if (font == g_fontStatus) type = 2;
     else if (font == g_fontSmall) type = 3;
-    SetPropW(h, L"fonttype", (HANDLE)(ULONG_PTR)type);
+    // 注意：SetPropW 的 hData 为 NULL 表示"删除该属性"，所以不能存 0。
+    // 统一存 type+1（1..4），UpdateFontProc 取回后再减 1。
+    // 旧代码把 Title(type=0) 存成 NULL → 跨屏 CreateFonts() 删掉旧 HFONT 后，
+    // Title 控件拿不到新字体，退化成系统默认小字（用户报告的"标题变小"）。
+    SetPropW(h, L"fonttype", (HANDLE)(ULONG_PTR)(type + 1));
 }
 
 // WM_DPICHANGED 后按 fonttype 给子控件换新字体
@@ -256,7 +260,7 @@ static BOOL CALLBACK UpdateFontProc(HWND child, LPARAM lp)
     HFONT* fonts = (HFONT*)lp;
     HANDLE ft = GetPropW(child, L"fonttype");
     if (ft) {
-        int t = (int)(ULONG_PTR)ft;
+        int t = (int)(ULONG_PTR)ft - 1;      // 存的时候加了 1（避免 0 被当成删除属性）
         if (t >= 0 && t <= 3)
             SendMessageW(child, WM_SETFONT, (WPARAM)fonts[t], TRUE);
     }
@@ -2295,6 +2299,42 @@ static void ShowTrayMenu()
 }
 
 // ---------- 窗口过程 ----------
+// 跨屏 / 缩放变化时的统一 DPI 应用函数（WM_DPICHANGED 与测试消息 WM_APP+101 共用）。
+// 测试接口用纯 wParam 传 DPI，避免跨进程 PostMessage 传 RECT 指针。
+static void ApplyDpiChange(UINT newDpi, const RECT* suggest)
+{
+    if (!newDpi) newDpi = 96;
+    UINT oldDpi = g_dpi ? g_dpi : 96;
+    g_dpi = newDpi;
+    CreateFonts();                                  // 新 DPI 下重建字体（会被下发到全部控件）
+
+    RECT rcFallback;
+    if (!suggest) {                                 // 测试消息没带建议矩形 → 用当前窗口矩形
+        if (!g_hwnd || !GetWindowRect(g_hwnd, &rcFallback)) return;
+        suggest = &rcFallback;
+    }
+    int nx = g_offscreen ? -32000 : suggest->left;  // offscreen 绝不允许移回可见区
+    int ny = g_offscreen ? -32000 : suggest->top;
+    SetWindowPos(g_hwnd, nullptr, nx, ny,
+        suggest->right - suggest->left, suggest->bottom - suggest->top,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+
+    DpiScaleCtx ctx{ oldDpi, newDpi };
+    EnumChildWindows(g_hwnd, ScaleChildProc, (LPARAM)&ctx);   // 子控件位置/尺寸按新 DPI 缩放
+    HFONT fontSet[4] = { g_fontTitle, g_fontBody, g_fontStatus, g_fontSmall };
+    EnumChildWindows(g_hwnd, UpdateFontProc, (LPARAM)fontSet); // 关键：按 fonttype 下发新字体
+    InvalidateRect(g_hwnd, nullptr, TRUE);
+    UpdateScrollbarOverlays();
+
+    LoadAppIcons(newDpi);
+    SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_hIconBig);
+    SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hIconSm);
+    g_nid.hIcon = g_hIconSm;
+    g_nid.uFlags = NIF_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     // --offscreen 硬保护：任何后续布局/居中/DPI 重排都不许把窗口移回可见区。
@@ -2347,29 +2387,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         PostMessageW(hwnd, WM_APP_SBPAINT, 0, 0);
         break;
 
+    case WM_APP_SBPAINT:
+        DrawCtlBorder(hList);
+        DrawCtlBorder(hMsg);
+        return 0;
+
     case WM_APP + 100: {          // 测试用：运行中切主题（wParam 0=light / 1=dark），不读写注册表
         g_forceTheme = (wParam == 0) ? 1 : 0;
         RefreshTheme();
         return 0;
     }
 
-    case WM_APP_SBPAINT:
-        DrawCtlBorder(hList);
-        DrawCtlBorder(hMsg);
+    case WM_APP + 101:            // 测试用：wParam = 新 DPI，无指针，后台可安全驱动
+        ApplyDpiChange((UINT)wParam, nullptr);
         return 0;
 
-    case WM_SETTINGCHANGE:
-        // 用户在「设置 → 个性化 → 颜色」里改了明暗或强调色：整窗重刷，
-        // 否则界面与滚动条会停在上一次的配色上。
-        // ImmersiveColorSet 是配色类设置变更的专用标识，其它系统设置变更不重绘。
-        if (wParam == 0 && lParam &&
-            _wcsicmp((const wchar_t*)lParam, L"ImmersiveColorSet") == 0)
-            RefreshTheme();
+    case WM_DPICHANGED:
+        ApplyDpiChange(HIWORD(wParam), (const RECT*)lParam);
         return 0;
 
-    case WM_THEMECHANGED:
-        // 系统视觉样式/主题切换广播（也覆盖 DarkMode_Explorer 不可用的老系统回退场景）
-        RefreshTheme();
+    case WM_PAINT:
+        PaintBackground(hwnd);
         return 0;
 
     case WM_PRINT:
@@ -2389,7 +2427,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SaveDC(hdc);
             SetViewportOrgEx(hdc, pt.x, pt.y, nullptr);
             IntersectClipRect(hdc, 0, 0, cw, chh);
-            // 递归打印该子窗口（控件会走上面的 WM_PRINT 分支补描边与滚动条）
             PrintWindow(c, hdc, 0);
             RestoreDC(hdc, -1);
         }
@@ -2400,47 +2437,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         UpdateScrollbarOverlays();          // 控件尺寸变了，覆盖窗要跟着走，不能留缝
         return 0;
 
-    case WM_PAINT:
-        PaintBackground(hwnd);
+    case WM_SETTINGCHANGE:
+        if (wParam == 0 && lParam &&
+            _wcsicmp((const wchar_t*)lParam, L"ImmersiveColorSet") == 0)
+            RefreshTheme();
         return 0;
 
-    case WM_DPICHANGED: {
-        // 跨显示器 / 系统缩放变化时：更新 DPI、重建字体、按比例重排子控件
-        UINT newDpi = HIWORD(wParam);
-        if (newDpi == 0) newDpi = 96;
-        UINT oldDpi = g_dpi ? g_dpi : 96;
-        g_dpi = newDpi;
-        // 按系统建议矩形调整窗口大小
-        const RECT* rcDpi = (const RECT*)lParam;
-        RECT rcCur;
-        GetWindowRect(hwnd, &rcCur);
-        // --offscreen 时禁止把窗口移回可见区
-        int nx = g_offscreen ? -32000 : rcDpi->left;
-        int ny = g_offscreen ? -32000 : rcDpi->top;
-        SetWindowPos(hwnd, nullptr, nx, ny,
-            rcDpi->right - rcDpi->left, rcDpi->bottom - rcDpi->top,
-            SWP_NOZORDER | SWP_NOACTIVATE);
-        // 用新 DPI 重建字体
-        CreateFonts();
-        // 按比例缩放所有子控件
-        DpiScaleCtx ctx{ oldDpi, newDpi };
-        EnumChildWindows(hwnd, ScaleChildProc, (LPARAM)&ctx);
-        // 给子控件下发新字体
-        HFONT fontSet[4] = { g_fontTitle, g_fontBody, g_fontStatus, g_fontSmall };
-        EnumChildWindows(hwnd, UpdateFontProc, (LPARAM)fontSet);
-        // 重绘整个窗口
-        InvalidateRect(hwnd, nullptr, TRUE);
-        UpdateScrollbarOverlays();   // 缩放后滚动条宽度/控件矩形都变了
-        // 按新 DPI 重新加载图标并更新标题栏/任务栏/托盘
-        LoadAppIcons(newDpi);
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_hIconBig);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hIconSm);
-        g_nid.hIcon = g_hIconSm;
-        g_nid.uFlags = NIF_ICON;
-        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-        g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    case WM_THEMECHANGED:
+        RefreshTheme();
         return 0;
-    }
+
 
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
