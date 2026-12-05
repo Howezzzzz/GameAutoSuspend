@@ -766,8 +766,8 @@ static bool IsPlausibleParent(DWORD childPid, DWORD parentPid)
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentPid);
     if (!hc || !hp) { if (hc) CloseHandle(hc); if (hp) CloseHandle(hp); return true; }
     FILETIME childCreate = {}, parentCreate = {}, ft = {};
-    bool ok = GetProcessTimes(hc, &childCreate, &ft, &ft, &ft, &ft) &&
-              GetProcessTimes(hp, &parentCreate, &ft, &ft, &ft, &ft);
+    bool ok = GetProcessTimes(hc, &childCreate, &ft, &ft, &ft) &&
+              GetProcessTimes(hp, &parentCreate, &ft, &ft, &ft);
     CloseHandle(hc);
     CloseHandle(hp);
     if (!ok) return true;
