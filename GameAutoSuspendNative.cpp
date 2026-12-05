@@ -10,6 +10,7 @@
 #include <dwmapi.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <wctype.h>
 #include <time.h>
 #include <string>
 #include <vector>
@@ -71,6 +72,7 @@
 #define IDC_BTN_EXIT   215
 #define IDC_BTN_UNBIND 217
 #define IDC_CHK_TASKBAR 218
+#define IDC_CHK_AUTOSTART 219
 #define IDC_BTN_PICK   219
 #define IDC_THEME_SEG     230   // 主题分段滑块
 #define IDC_HINT       300
@@ -103,7 +105,11 @@ static bool g_exiting = false;
 static DWORD g_targetPid = 0;
 static HWND g_targetHwnd = nullptr;
 static std::vector<DWORD> g_frozenPids;
-static DWORD g_awayTick = 0;
+// 冻结连续失败的退避：整树一个都挂不起（权限不足/进程受保护）时不再每次判定都重试刷日志，
+// 而是按 2→4→8→16→30 秒逐步拉长间隔；冻结成功、用户切回游戏、换目标时清零。
+static int g_freezeFailCount = 0;      // 连续失败次数
+static DWORD g_freezeRetryTick = 0;    // 早于这个时刻不再发起冻结（0 = 不限制）
+static void ResetFreezeBackoff() { g_freezeFailCount = 0; g_freezeRetryTick = 0; }
 static DWORD g_treeTick = 0;
 static DWORD g_targetGen = 0;   // 目标代数：BindTo / UnbindTarget 每次换目标 +1，供在途的冻结线程识别"目标已换"
 static std::vector<ProcInfo> g_cachedTree;
@@ -143,8 +149,8 @@ static constexpr int B_CTL      = 1;     // 控件描边宽度（客户区按此
 // 卡片纵向布局（设计像素）：y 起点 + 高度（卡片间统一留 GAP_CARD）
 static constexpr int CARD1_Y = 96,  CARD1_H = 132;   // 状态
 static constexpr int CARD2_Y = 240, CARD2_H = 252;   // 目标游戏
-static constexpr int CARD3_Y = 504, CARD3_H = 112;   // 设置
-static constexpr int FOOTER_Y = 628;                 // 底部按钮行
+static constexpr int CARD3_Y = 504, CARD3_H = 142;   // 设置
+static constexpr int FOOTER_Y = 658;                 // 底部按钮行
 
 // 卡片内容区左右边界（设计像素）
 static constexpr int CONTENT_L = PAD_PAGE + PAD_CARD;   // 48
@@ -159,7 +165,7 @@ static HBRUSH g_brBg = nullptr, g_brCard = nullptr, g_brInput = nullptr;
 static HFONT g_fontTitle = nullptr, g_fontBody = nullptr, g_fontStatus = nullptr, g_fontSmall = nullptr;
 
 static HWND hStatus, hMsg, hProc, hPidEdit, hTitle, hList, hManual;
-static HWND hHide, hResumeDelay, hDebounce, hChkLauncher, hChkTaskbar;
+static HWND hHide, hResumeDelay, hDebounce, hChkLauncher, hChkTaskbar, hChkAutoStart;
 static HWND hBtnCapture, hBtnBind, hBtnPause, hBtnResume, hBtnExit, hBtnUnbind, hBtnPick, hTreeLabel;
 
 struct BtnInfo { int id; bool primary; bool hot; bool pressed; bool checkable; bool checked; WNDPROC oldProc; };
@@ -280,6 +286,7 @@ static void SetInt(const wchar_t* key, int val);   // 定义见配置一节
 static int g_forceTheme = -1;
 static bool g_offscreen = false;      // --offscreen：启动即移到 -32000，且永不回可见区
 static bool g_noHooks = false;        // --no-hooks：不装 WH_MOUSE_LL 全局鼠标钩子
+static bool g_autostart = false;      // --autostart：由开机自启动拉起，启动后不出窗口，只在托盘待命
 static bool g_themeFromCmd = false;   // 命令行给了 --force-theme → 忽略配置文件里的 ThemeMode
 
 // 主题三态模式：0=跟随系统（默认）1=浅色 2=深色。
@@ -579,6 +586,72 @@ static int ResumeDelay() { return GetInt(L"ResumeDelayMs", 300); }
 static int Debounce() { int v = GetInt(L"DebounceMs", 600); return v < 100 ? 600 : v; }
 static bool IncludeLauncher() { return GetInt(L"IncludeLauncher", 1) != 0; }
 static bool TaskbarClickResume() { return GetInt(L"TaskbarClickResume", 1) != 0; }
+static bool AutoStart() { return GetInt(L"AutoStart", 0) != 0; }
+
+// 本文件以 WIN32_LEAN_AND_MEAN 方式包含 windows.h，只有 GetPrivateProfileIntW 有声明，
+// 读写文本值的两个函数按 SDK 原型在此自行声明（kernel32.dll 导出）。
+extern "C" {
+__declspec(dllimport) DWORD WINAPI GetPrivateProfileStringW(LPCWSTR lpAppName, LPCWSTR lpKeyName, LPCWSTR lpDefault,
+    LPWSTR lpReturnedString, DWORD nSize, LPCWSTR lpFileName);
+__declspec(dllimport) BOOL WINAPI WritePrivateProfileStringW(LPCWSTR lpAppName, LPCWSTR lpKeyName, LPCWSTR lpString, LPCWSTR lpFileName);
+}
+
+// 按游戏记住"取消勾选"的进程：存 ini 的 [Excluded] 节，键 = 主程序文件名（小写），值 = 进程名列表（分号分隔）。
+// 下次捕获同一个游戏时自动套用；取消勾选的名单随勾选操作即时保存。
+static std::set<std::wstring> g_excludedNames;
+static std::wstring g_gameKey;          // 当前目标的主程序文件名（小写）
+
+static std::wstring LowerCopy(const std::wstring& s)
+{
+    std::wstring r = s;
+    for (auto& c : r) c = (wchar_t)towlower(c);
+    return r;
+}
+
+static void SaveExcludedNames()
+{
+    if (g_gameKey.empty()) return;
+    std::wstring v;
+    for (const auto& n : g_excludedNames) { if (!v.empty()) v += L';'; v += n; }
+    WritePrivateProfileStringW(L"Excluded", g_gameKey.c_str(), v.empty() ? nullptr : v.c_str(), ConfigPath().c_str());
+}
+
+static std::set<std::wstring> LoadExcludedNames(const std::wstring& key)
+{
+    std::set<std::wstring> r;
+    if (key.empty()) return r;
+    wchar_t buf[4096] = { 0 };
+    DWORD n = GetPrivateProfileStringW(L"Excluded", key.c_str(), L"", buf, 4096, ConfigPath().c_str());
+    std::wstring cur;
+    for (DWORD i = 0; i < n; ++i) {
+        if (buf[i] == L';') { if (!cur.empty()) r.insert(cur); cur.clear(); }
+        else cur += buf[i];
+    }
+    if (!cur.empty()) r.insert(cur);
+    return r;
+}
+
+// 开机自启动：写当前用户的 Run 键，命令行带 --autostart（启动后不出窗口，只在托盘待命）。
+// 每次开启、以及每次带着自启设置启动时，都按当前 exe 路径重写一遍，程序被移动后路径不会失效。
+static void ApplyAutoStart(bool on)
+{
+    HKEY k = nullptr;
+    LSTATUS rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr);
+    if (rc != ERROR_SUCCESS) {
+        Log(L"设置开机自启动失败（注册表错误 %ld），可在设置里重新勾选一次。", (long)rc);
+        return;
+    }
+    if (on) {
+        wchar_t exe[MAX_PATH] = { 0 };
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --autostart";
+        RegSetValueExW(k, L"GameAutoSuspend", 0, REG_SZ, (const BYTE*)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(k, L"GameAutoSuspend");
+    }
+    RegCloseKey(k);
+}
 
 // ---------- 任务栏点击检测 ----------
 // 冻结后目标窗口被最小化、进程已挂起，点任务栏图标时系统无法把前台切过去
@@ -851,6 +924,13 @@ static bool TreeRowChecked(size_t i)
     return g_treeRows[i].isMain || !g_excludedPids.count(g_treeRows[i].pid);
 }
 
+// 把按名字保存的名单套到当前进程树的 PID 上（树在捕获/刷新时才重建，所以放在刷新里做）
+static void ApplyExcludedNamesToRows()
+{
+    for (const auto& row : g_treeRows)
+        if (!row.isMain && g_excludedNames.count(LowerCopy(row.name))) g_excludedPids.insert(row.pid);
+}
+
 static int TreePageRows(HWND h)
 {
     RECT rc;
@@ -939,14 +1019,18 @@ static void TreeToggle(HWND h, size_t i)
         Log(L"主进程是监控与恢复的锚点，始终参与冻结；若要整个放弃这个目标，请点「解除绑定」。");
         return;
     }
+    std::wstring key = LowerCopy(row.name);   // 同名进程会一起记住
     if (TreeRowChecked(i)) {
         g_excludedPids.insert(row.pid);
+        g_excludedNames.insert(key);
         ResumePidIfFrozen(row.pid);
         Log(L"已取消勾选 %s(PID %lu)，本次绑定期间不再冻结它。", row.name.c_str(), row.pid);
     } else {
         g_excludedPids.erase(row.pid);
+        g_excludedNames.erase(key);
         Log(L"已勾选 %s(PID %lu)，失焦时会一起冻结。", row.name.c_str(), row.pid);
     }
+    SaveExcludedNames();   // 按游戏记住这次选择
     InvalidateRect(h, nullptr, FALSE);
     TreeUpdateLabel();
 }
@@ -1155,6 +1239,8 @@ static void RefreshTreeUi()
         r.isMain = (p.pid == g_targetPid);
         g_treeRows.push_back(r);
     }
+    ApplyExcludedNamesToRows();     // 套用上次为这个游戏保存的"取消勾选"名单
+
     g_treeCur = -1;                 // 当前行尽量留在原来的进程上
     if (curPid)
         for (size_t i = 0; i < g_treeRows.size(); ++i)
@@ -1192,6 +1278,9 @@ static void UnbindTarget()
     g_awayTick = 0;
     g_cachedTree.clear();
     g_treeTick = 0;
+    ResetFreezeBackoff();
+    g_excludedNames.clear();
+    g_gameKey.clear();
     g_treeRows.clear();
     g_treeCur = -1;
     if (hList) { TreeSyncScroll(hList); InvalidateRect(hList, nullptr, FALSE); }
@@ -1225,6 +1314,8 @@ static void BindTo(DWORD pid, HWND hwnd)
     g_excludedPids.clear();   // 换目标时清空"已移除"名单，避免误伤新目标的同名 PID
     g_extraPids.clear();      // 换目标时清空"准星手动加入"名单
     g_awayTick = 0;
+    ResetFreezeBackoff();
+    g_excludedNames.clear();  // 名单在下面取得主程序文件名后再按新目标载入
     std::wstring name;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h) {
@@ -1241,9 +1332,13 @@ static void BindTo(DWORD pid, HWND hwnd)
     wchar_t pidbuf[32]; swprintf_s(pidbuf, 32, L"%lu", pid);
     SetCtrlText(hPidEdit, pidbuf);
     SetCtrlText(hTitle, WindowTitle(hwnd));
+    g_gameKey = LowerCopy(name);
+    g_excludedNames = LoadExcludedNames(g_gameKey);
     RefreshTreeUi();
     SetState(L"已捕获", g_accent);
     Log(L"已捕获 PID %lu，开始监控窗口焦点。", pid);
+    if (!g_excludedNames.empty())
+        Log(L"已按上次的设置自动取消勾选 %zu 个进程。", g_excludedNames.size());
 }
 
 static void ResumeAllImmediate()
@@ -1291,6 +1386,7 @@ static DWORD WINAPI FreezeWorker(LPVOID)
     if (!g_captured || g_frozen || g_busy || g_exiting) { LeaveCriticalSection(&g_cs); return 0; }
     g_busy = true;
     DWORD gen = g_targetGen;   // 记下本次冻结对应的目标代数
+    bool quiet = g_freezeFailCount > 0;   // 重试时不再逐个进程刷失败日志
     LeaveCriticalSection(&g_cs);
     PostMessageW(g_hwnd, WM_APP_FREEZE_BEGIN, 0, 0);
 
@@ -1318,12 +1414,13 @@ static DWORD WINAPI FreezeWorker(LPVOID)
         if (IsForbiddenName(p.name)) continue;
         HANDLE h = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, p.pid);
         if (!h) {
-            Log(L"挂起 %s(PID %lu) 失败：OpenProcess 错误 %lu", p.name.c_str(), p.pid, GetLastError());
+            DWORD err = GetLastError();
+            if (!quiet) Log(L"挂起 %s(PID %lu) 失败：OpenProcess 错误 %lu", p.name.c_str(), p.pid, err);
             continue;
         }
         LONG st = pNtSuspend ? pNtSuspend(h) : -1;
         CloseHandle(h);
-        if (st != 0)
+        if (st != 0 && !quiet)
             Log(L"挂起 %s(PID %lu) 失败：NTSTATUS 0x%08X", p.name.c_str(), p.pid, (unsigned int)st);
         else
             ok.push_back(p.pid);
@@ -1342,12 +1439,22 @@ static DWORD WINAPI FreezeWorker(LPVOID)
 
     EnterCriticalSection(&g_cs);
     if (ok.empty()) {
-        if (!cancelled) Log(L"冻结失败：没有任何进程被成功挂起（权限不足或进程受保护）。");
+        if (!cancelled) {
+            ++g_freezeFailCount;
+            int step = g_freezeFailCount - 1; if (step > 4) step = 4;
+            int delayMs = 2000 << step; if (delayMs > 30000) delayMs = 30000;
+            g_freezeRetryTick = GetTickCount() + (DWORD)delayMs;
+            if (g_freezeFailCount == 1)
+                Log(L"冻结失败：没有任何进程被成功挂起（权限不足或进程受保护），%d 秒后重试。", delayMs / 1000);
+            else
+                Log(L"冻结仍然失败（已连续 %d 次），%d 秒后再试。", g_freezeFailCount, delayMs / 1000);
+        }
         PostMessageW(g_hwnd, WM_APP_FREEZE_DONE, 0, 0);
     } else {
         g_frozenPids = ok;
         g_frozen = true;
         g_awayTick = 0;
+        ResetFreezeBackoff();
         PostMessageW(g_hwnd, WM_APP_FREEZE_DONE, (WPARAM)ok.size(), 0);
     }
     g_busy = false;
@@ -1598,6 +1705,8 @@ static void PickWindowAtCursor()
 
     g_extraPids.insert(pid);
     g_excludedPids.erase(pid);
+    g_excludedNames.erase(LowerCopy(name));
+    SaveExcludedNames();
     RefreshTreeUi();
     Log(L"已用准星把 %s(PID %lu) 加入进程树，切走后会一起冻结。", name.c_str(), pid);
 }
@@ -2358,6 +2467,8 @@ static void BuildUi(HWND hwnd)
         chkL, slblY - 2, chkW, H_CHK, IDC_LAUNCHER, false, true, IncludeLauncher());
     hChkTaskbar = MakeButton(hwnd, L"点击任务栏图标时自动恢复",
         chkL, slblY + H_CHK + 4, chkW, H_CHK, IDC_CHK_TASKBAR, false, true, TaskbarClickResume());
+    hChkAutoStart = MakeButton(hwnd, L"开机自动启动（启动后待在托盘）",
+        chkL, slblY + (H_CHK + 4) * 2, chkW, H_CHK, IDC_CHK_AUTOSTART, false, true, AutoStart());
 
     // ---------- 底部操作行：三段等间距，末段右对齐贴内容区边界 ----------
     const int fW1 = 150, fW2 = 250;
@@ -2429,6 +2540,12 @@ static bool IsValidDelay(const wchar_t* s)
     return true;
 }
 
+static bool IsAutoStartChecked()
+{
+    auto it = g_buttons.find(hChkAutoStart);
+    return it != g_buttons.end() && it->second.checked;
+}
+
 static void SaveSettingsFromUi()
 {
     wchar_t buf[32];
@@ -2441,6 +2558,8 @@ static void SaveSettingsFromUi()
     if (IsValidDelay(buf)) SetInt(L"DebounceMs", _wtoi(buf));
     SetInt(L"IncludeLauncher", IsLauncherChecked() ? 1 : 0);
     SetInt(L"TaskbarClickResume", IsTaskbarResumeChecked() ? 1 : 0);
+    SetInt(L"AutoStart", IsAutoStartChecked() ? 1 : 0);
+    ApplyAutoStart(IsAutoStartChecked());   // 立即写入/移除开机自启动项
 }
 
 static void ShowTrayMenu()
@@ -2654,6 +2773,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_CHK_TASKBAR) {
             OnCheckboxClick(hChkTaskbar);
         }
+        if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_CHK_AUTOSTART) {
+            OnCheckboxClick(hChkAutoStart);
+            Log(IsAutoStartChecked() ? L"已开启开机自动启动：开机后在托盘待命，双击托盘图标打开窗口。"
+                                     : L"已关闭开机自动启动。");
+        }
         return 0;
 
     case WM_APP_TRAY:
@@ -2705,6 +2829,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DWORD now = GetTickCount();
             if (IsInTree(fgPid)) {
                 g_awayTick = 0;
+                ResetFreezeBackoff();   // 用户已回到游戏，重新开始计失败次数
                 EnterCriticalSection(&g_cs);
                 bool isFrozen = g_frozen;
                 LeaveCriticalSection(&g_cs);
@@ -2715,7 +2840,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 LeaveCriticalSection(&g_cs);
                 if (isFrozen) return 0;
                 if (g_awayTick == 0) g_awayTick = now;
-                if (now - g_awayTick >= (DWORD)Debounce()) StartFreeze();
+                if (now - g_awayTick >= (DWORD)Debounce() &&
+                    (g_freezeRetryTick == 0 || (int)(now - g_freezeRetryTick) >= 0))   // 失败退避期内不重试
+                    StartFreeze();
             }
             return 0;
         }
@@ -2805,6 +2932,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
         else if (wcsstr(lpCmdLine, L"--force-theme=light")) g_forceTheme = 1;
         if (wcsstr(lpCmdLine, L"--offscreen")) g_offscreen = true;     // 自动化验证：窗口永不进可见区
         if (wcsstr(lpCmdLine, L"--no-hooks")) g_noHooks = true;        // 不装全局鼠标钩子
+        if (wcsstr(lpCmdLine, L"--autostart")) g_autostart = true;      // 开机自启动拉起：只待在托盘
         g_themeFromCmd = (wcsstr(lpCmdLine, L"--force-theme") != nullptr);
     }
 
@@ -2879,7 +3007,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     g_hwnd = CreateWindowExW(0, L"GameAutoSuspendNative",
         L"游影小憩 · GameAutoSuspend",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, Scale(720), Scale(752), nullptr, nullptr, hInst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, Scale(720), Scale(782), nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
 
     // --offscreen：这是自动化验证的红线。创建后立刻移到屏幕外，早于任何 ShowWindow，
@@ -2928,8 +3056,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     }
 
     ApplyDwmAttributes();
-    ShowWindow(g_hwnd, g_offscreen ? SW_SHOWNOACTIVATE : SW_SHOW);
-    UpdateWindow(g_hwnd);
+    if (AutoStart()) ApplyAutoStart(true);   // 程序可能被移动过：按当前路径刷新自启动项
+    if (g_autostart && !g_offscreen) {
+        // 开机自启动：窗口不出现在前台，只在托盘待命，避免每次开机弹窗挡住桌面
+        g_nid.uFlags = NIF_INFO;
+        wcscpy_s(g_nid.szInfo, L"已在后台运行，双击托盘图标可打开窗口。");
+        wcscpy_s(g_nid.szInfoTitle, L"游影小憩");
+        g_nid.dwInfoFlags = NIIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    } else {
+        ShowWindow(g_hwnd, g_offscreen ? SW_SHOWNOACTIVATE : SW_SHOW);
+        UpdateWindow(g_hwnd);
+    }
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
