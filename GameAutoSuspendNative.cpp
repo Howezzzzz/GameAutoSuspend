@@ -72,7 +72,7 @@
 #define IDC_BTN_EXIT   215
 #define IDC_BTN_UNBIND 217
 #define IDC_CHK_TASKBAR 218
-#define IDC_CHK_AUTOSTART 219
+#define IDC_CHK_TRAY 219
 #define IDC_BTN_PICK   219
 #define IDC_THEME_SEG     230   // 主题分段滑块
 #define IDC_HINT       300
@@ -108,6 +108,7 @@ static std::vector<DWORD> g_frozenPids;
 // 冻结连续失败的退避：整树一个都挂不起（权限不足/进程受保护）时不再每次判定都重试刷日志，
 // 而是按 2→4→8→16→30 秒逐步拉长间隔；冻结成功、用户切回游戏、换目标时清零。
 static DWORD g_awayTick = 0;
+static DWORD g_treeCheckTick = 0;     // 上次核对进程树有没有变化的时间
 static int g_freezeFailCount = 0;      // 连续失败次数
 static DWORD g_freezeRetryTick = 0;    // 早于这个时刻不再发起冻结（0 = 不限制）
 static void ResetFreezeBackoff() { g_freezeFailCount = 0; g_freezeRetryTick = 0; }
@@ -166,7 +167,7 @@ static HBRUSH g_brBg = nullptr, g_brCard = nullptr, g_brInput = nullptr;
 static HFONT g_fontTitle = nullptr, g_fontBody = nullptr, g_fontStatus = nullptr, g_fontSmall = nullptr;
 
 static HWND hStatus, hMsg, hProc, hPidEdit, hTitle, hList, hManual;
-static HWND hHide, hResumeDelay, hDebounce, hChkLauncher, hChkTaskbar, hChkAutoStart;
+static HWND hHide, hResumeDelay, hDebounce, hChkLauncher, hChkTaskbar, hChkTray;
 static HWND hBtnCapture, hBtnBind, hBtnPause, hBtnResume, hBtnExit, hBtnUnbind, hBtnPick, hTreeLabel;
 
 struct BtnInfo { int id; bool primary; bool hot; bool pressed; bool checkable; bool checked; WNDPROC oldProc; };
@@ -287,7 +288,7 @@ static void SetInt(const wchar_t* key, int val);   // 定义见配置一节
 static int g_forceTheme = -1;
 static bool g_offscreen = false;      // --offscreen：启动即移到 -32000，且永不回可见区
 static bool g_noHooks = false;        // --no-hooks：不装 WH_MOUSE_LL 全局鼠标钩子
-static bool g_autostart = false;      // --autostart：由开机自启动拉起，启动后不出窗口，只在托盘待命
+static bool g_startHidden = false;     // 启动后不出窗口，只在托盘待命（设置项或命令行 --tray）
 static bool g_themeFromCmd = false;   // 命令行给了 --force-theme → 忽略配置文件里的 ThemeMode
 
 // 主题三态模式：0=跟随系统（默认）1=浅色 2=深色。
@@ -587,7 +588,7 @@ static int ResumeDelay() { return GetInt(L"ResumeDelayMs", 300); }
 static int Debounce() { int v = GetInt(L"DebounceMs", 600); return v < 100 ? 600 : v; }
 static bool IncludeLauncher() { return GetInt(L"IncludeLauncher", 1) != 0; }
 static bool TaskbarClickResume() { return GetInt(L"TaskbarClickResume", 1) != 0; }
-static bool AutoStart() { return GetInt(L"AutoStart", 0) != 0; }
+static bool StartInTray() { return GetInt(L"StartInTray", 0) != 0; }
 
 // 本文件以 WIN32_LEAN_AND_MEAN 方式包含 windows.h，只有 GetPrivateProfileIntW 有声明，
 // 读写文本值的两个函数按 SDK 原型在此自行声明（kernel32.dll 导出）。
@@ -632,26 +633,17 @@ static std::set<std::wstring> LoadExcludedNames(const std::wstring& key)
     return r;
 }
 
-// 开机自启动：写当前用户的 Run 键，命令行带 --autostart（启动后不出窗口，只在托盘待命）。
-// 每次开启、以及每次带着自启设置启动时，都按当前 exe 路径重写一遍，程序被移动后路径不会失效。
-static void ApplyAutoStart(bool on)
+// v1.21 曾把"开机自启动"写在注册表 Run 键里。本程序需要管理员权限，Run 键无法自动提权，
+// 每次登录都会弹管理员确认框，所以这个功能已经去掉。这里顺手把旧版留下的启动项清掉，
+// 升级后登录时就不会再弹那个确认框。
+static void RemoveLegacyRunEntry()
 {
     HKEY k = nullptr;
-    LSTATUS rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr);
-    if (rc != ERROR_SUCCESS) {
-        Log(L"设置开机自启动失败（注册表错误 %ld），可在设置里重新勾选一次。", (long)rc);
-        return;
-    }
-    if (on) {
-        wchar_t exe[MAX_PATH] = { 0 };
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --autostart";
-        RegSetValueExW(k, L"GameAutoSuspend", 0, REG_SZ, (const BYTE*)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
-    } else {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
         RegDeleteValueW(k, L"GameAutoSuspend");
+        RegCloseKey(k);
     }
-    RegCloseKey(k);
 }
 
 // ---------- 任务栏点击检测 ----------
@@ -1225,6 +1217,18 @@ static LRESULT CALLBACK ProcListProc(HWND h, UINT msg, WPARAM wParam, LPARAM lPa
         return DLGC_WANTARROWS | DLGC_WANTCHARS;
     }
     return DefWindowProcW(h, msg, wParam, lParam);
+}
+
+// 进程树与当前列表是否已经不一致（有进程新启动或退出）。
+// 冻结前会重新扫描进程树，所以运行中新启动的子进程本来就会被一起冻结；
+// 这里只是让列表及时跟上，用户才能看到并给它取消勾选。
+static bool TreeSetChanged()
+{
+    std::vector<ProcInfo> tree = BuildTree(g_targetPid, false);
+    if (tree.size() != g_treeRows.size()) return true;
+    for (size_t i = 0; i < tree.size(); ++i)
+        if (tree[i].pid != g_treeRows[i].pid || tree[i].name != g_treeRows[i].name) return true;
+    return false;
 }
 
 static void RefreshTreeUi()
@@ -2468,8 +2472,8 @@ static void BuildUi(HWND hwnd)
         chkL, slblY - 2, chkW, H_CHK, IDC_LAUNCHER, false, true, IncludeLauncher());
     hChkTaskbar = MakeButton(hwnd, L"点击任务栏图标时自动恢复",
         chkL, slblY + H_CHK + 4, chkW, H_CHK, IDC_CHK_TASKBAR, false, true, TaskbarClickResume());
-    hChkAutoStart = MakeButton(hwnd, L"开机自动启动（启动后待在托盘）",
-        chkL, slblY + (H_CHK + 4) * 2, chkW, H_CHK, IDC_CHK_AUTOSTART, false, true, AutoStart());
+    hChkTray = MakeButton(hwnd, L"启动后待在托盘（不显示窗口）",
+        chkL, slblY + (H_CHK + 4) * 2, chkW, H_CHK, IDC_CHK_TRAY, false, true, StartInTray());
 
     // ---------- 底部操作行：三段等间距，末段右对齐贴内容区边界 ----------
     const int fW1 = 150, fW2 = 250;
@@ -2541,9 +2545,9 @@ static bool IsValidDelay(const wchar_t* s)
     return true;
 }
 
-static bool IsAutoStartChecked()
+static bool IsStartInTrayChecked()
 {
-    auto it = g_buttons.find(hChkAutoStart);
+    auto it = g_buttons.find(hChkTray);
     return it != g_buttons.end() && it->second.checked;
 }
 
@@ -2559,8 +2563,7 @@ static void SaveSettingsFromUi()
     if (IsValidDelay(buf)) SetInt(L"DebounceMs", _wtoi(buf));
     SetInt(L"IncludeLauncher", IsLauncherChecked() ? 1 : 0);
     SetInt(L"TaskbarClickResume", IsTaskbarResumeChecked() ? 1 : 0);
-    SetInt(L"AutoStart", IsAutoStartChecked() ? 1 : 0);
-    ApplyAutoStart(IsAutoStartChecked());   // 立即写入/移除开机自启动项
+    SetInt(L"StartInTray", IsStartInTrayChecked() ? 1 : 0);
 }
 
 static void ShowTrayMenu()
@@ -2774,10 +2777,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_CHK_TASKBAR) {
             OnCheckboxClick(hChkTaskbar);
         }
-        if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_CHK_AUTOSTART) {
-            OnCheckboxClick(hChkAutoStart);
-            Log(IsAutoStartChecked() ? L"已开启开机自动启动：开机后在托盘待命，双击托盘图标打开窗口。"
-                                     : L"已关闭开机自动启动。");
+        if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_CHK_TRAY) {
+            OnCheckboxClick(hChkTray);
+            Log(IsStartInTrayChecked() ? L"已开启：下次启动时不显示窗口，只在托盘待命，双击托盘图标可打开。"
+                                       : L"已关闭：下次启动时直接显示窗口。");
         }
         return 0;
 
@@ -2798,6 +2801,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (wParam == IDT_POLL) {
             if (!g_captured || !g_monitoring || g_busy || g_exiting || g_capturing) return 0;
+
+            // 进程树自动刷新：约每 3 秒核对一次，游戏运行中新启动/退出的进程会及时出现在列表里
+            {
+                DWORD nowTick = GetTickCount();
+                if (nowTick - g_treeCheckTick >= 3000) {
+                    g_treeCheckTick = nowTick;
+                    if (TreeSetChanged()) RefreshTreeUi();
+                }
+            }
 
             // 【任务栏点击恢复】冻结后游戏窗口被最小化且进程已挂起，
             // 点任务栏图标时 Windows 无法把前台切过去（挂起进程不响应），
@@ -2933,9 +2945,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
         else if (wcsstr(lpCmdLine, L"--force-theme=light")) g_forceTheme = 1;
         if (wcsstr(lpCmdLine, L"--offscreen")) g_offscreen = true;     // 自动化验证：窗口永不进可见区
         if (wcsstr(lpCmdLine, L"--no-hooks")) g_noHooks = true;        // 不装全局鼠标钩子
-        if (wcsstr(lpCmdLine, L"--autostart")) g_autostart = true;      // 开机自启动拉起：只待在托盘
+        if (wcsstr(lpCmdLine, L"--tray")) g_startHidden = true;          // 命令行要求启动后待在托盘
         g_themeFromCmd = (wcsstr(lpCmdLine, L"--force-theme") != nullptr);
     }
+    if (StartInTray()) g_startHidden = true;                             // 设置项：启动后待在托盘
+    if (!g_offscreen) RemoveLegacyRunEntry();                            // 清掉 v1.21 留下的开机自启动项
 
     // 【单实例保护】双开会注册两个托盘图标、各挂起一次（挂起计数叠加），
     // 先退出的实例只恢复一次，游戏仍处于挂起状态。发现已有实例时直接退出。
@@ -3057,9 +3071,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     }
 
     ApplyDwmAttributes();
-    if (AutoStart()) ApplyAutoStart(true);   // 程序可能被移动过：按当前路径刷新自启动项
-    if (g_autostart && !g_offscreen) {
-        // 开机自启动：窗口不出现在前台，只在托盘待命，避免每次开机弹窗挡住桌面
+    if (g_startHidden && !g_offscreen) {
+        // 启动后待在托盘：窗口不出现在前台
         g_nid.uFlags = NIF_INFO;
         wcscpy_s(g_nid.szInfo, L"已在后台运行，双击托盘图标可打开窗口。");
         wcscpy_s(g_nid.szInfoTitle, L"游影小憩");
