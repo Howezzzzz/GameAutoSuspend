@@ -69,7 +69,6 @@
 #define IDC_BTN_PAUSE  213
 #define IDC_BTN_RESUME 214
 #define IDC_BTN_EXIT   215
-#define IDC_BTN_REMOVE 216
 #define IDC_BTN_UNBIND 217
 #define IDC_CHK_TASKBAR 218
 #define IDC_BTN_PICK   219
@@ -108,7 +107,7 @@ static DWORD g_awayTick = 0;
 static DWORD g_treeTick = 0;
 static DWORD g_targetGen = 0;   // 目标代数：BindTo / UnbindTarget 每次换目标 +1，供在途的冻结线程识别"目标已换"
 static std::vector<ProcInfo> g_cachedTree;
-static std::set<DWORD> g_excludedPids;   // 用户在进程树列表里手动移除的 PID（不参与冻结）
+static std::set<DWORD> g_excludedPids;   // 在进程树列表里被取消勾选的 PID（不参与冻结）
 static std::set<DWORD> g_extraPids;      // 用准星拖拽手动加入进程树的 PID（不属目标树也纳入冻结）
 static int g_captureCount = 0;
 static bool g_capturing = false;       // 正在倒计时捕获中（暂停失焦监控，防止冻结旧目标）
@@ -161,7 +160,7 @@ static HFONT g_fontTitle = nullptr, g_fontBody = nullptr, g_fontStatus = nullptr
 
 static HWND hStatus, hMsg, hProc, hPidEdit, hTitle, hList, hManual;
 static HWND hHide, hResumeDelay, hDebounce, hChkLauncher, hChkTaskbar;
-static HWND hBtnCapture, hBtnBind, hBtnPause, hBtnResume, hBtnExit, hBtnRemove, hBtnUnbind, hBtnPick, hTreeLabel;
+static HWND hBtnCapture, hBtnBind, hBtnPause, hBtnResume, hBtnExit, hBtnUnbind, hBtnPick, hTreeLabel;
 
 struct BtnInfo { int id; bool primary; bool hot; bool pressed; bool checkable; bool checked; WNDPROC oldProc; };
 static std::map<HWND, BtnInfo> g_buttons;
@@ -383,7 +382,7 @@ static void InitTheme()
 //   · 只调 SetWindowTheme(h, L"DarkMode_Explorer") → EDIT 的滚动条变深，LISTBOX 完全无效；
 //   · 再叠加 uxtheme 的未公开导出 SetPreferredAppMode(ForceDark) → EDIT 稳定为深色。
 // 2026-12-05 实测（Win11，v1.17）：LISTBOX 的滚动条在深色模式下仍是白色，两层都做了也没用。
-// 所以进程树已改用只读多行文本框（见 RefreshTreeUi 上方说明），不再依赖这条对 LISTBOX 生效。
+// 所以进程树不再用列表框（现为自绘列表 + 系统滚动条，见「进程树复选列表」一节）。
 // 两层都要做：进程级首选模式负责让系统控件按暗色绘制，窗口级主题负责滚动条部件。
 enum PreferredAppMode { kAppModeDefault = 0, kAppModeAllowDark = 1, kAppModeForceDark = 2, kAppModeForceLight = 3 };
 typedef PreferredAppMode(WINAPI* PFN_SetPreferredAppMode)(PreferredAppMode);
@@ -762,7 +761,9 @@ static std::vector<ProcInfo> BuildTree(DWORD target, bool applyExclusion = true)
         // 目标进程已退出时不再构建树；但手工用准星添加的 PID 仍保留在列表中
         for (DWORD pid : g_extraPids) {
             auto it = byPid.find(pid);
-            if (it != byPid.end() && !IsForbiddenName(it->second.name)) result.push_back(it->second);
+            if (it == byPid.end() || IsForbiddenName(it->second.name)) continue;
+            if (applyExclusion && g_excludedPids.count(pid)) continue;
+            result.push_back(it->second);
         }
         return result;
     }
@@ -808,6 +809,7 @@ static std::vector<ProcInfo> BuildTree(DWORD target, bool applyExclusion = true)
         auto it = byPid.find(pid);
         if (it == byPid.end()) continue;
         if (IsForbiddenName(it->second.name)) continue;
+        if (applyExclusion && g_excludedPids.count(pid)) continue;   // 被取消勾选的不参与冻结
         bool dup = false;
         for (const auto& r : result) if (r.pid == pid) { dup = true; break; }
         if (!dup) result.push_back(it->second);
@@ -827,105 +829,79 @@ static bool IsInTree(DWORD pid)
     return false;
 }
 
-// 进程树用只读多行文本框显示，而不是列表框：列表框的滚动条不认系统深色主题，
-// 深色模式下会一直是一条白色粗条；文本框的滚动条由系统按主题绘制。
-// 「选中一行」用整行选区模拟，g_treePids / g_treeLines 与框内文本逐行一一对应。
-// 普通 EDIT 不会通知「选区变了」（EN_SELCHANGE 只有富文本框才支持），所以对齐整行的时机
-// 由子类过程把关：鼠标松手（WM_LBUTTONUP）与按键松开（WM_KEYUP）之后各对齐一次。
-static std::vector<DWORD> g_treePids;
-static std::vector<std::wstring> g_treeLines;
-static void SelectTreeLine();   // 定义见下方
+// ---------- 进程树复选列表（自绘控件，窗口类 GASProcList） ----------
+// 每行 = 复选框 + "PID  名称"；首行上方、每两行之间、末行下方各一条分隔线，方便区分进程。
+// 勾选 = 失焦时会冻结；取消勾选 = 本次绑定期间不冻结它（原「移除所选」按钮的做法并入复选框）。
+// 主进程是监控与恢复的锚点，恒为勾选且不可取消。
+// 滚动条用系统的 WS_VSCROLL（深色主题由 ApplyScrollbarTheme 下发），行内容由本控件自己画。
+// 说明：这里用的是列表框的替代实现。列表框的滚动条不认系统深色主题，深色模式下会一直是
+// 白色粗条，所以进程树先后改过文本框、再到现在的自绘列表；自绘的只有行内容，不含滚动条。
+struct ProcRow { DWORD pid; std::wstring name; bool isMain; };
+static std::vector<ProcRow> g_treeRows;
+static int g_treeTop = 0;          // 顶部可见行的行号
+static int g_treeCur = -1;         // 当前行（键盘操作与行高亮用）
+static int g_treeRowH = 28;        // 行高：字体高度 + 上下留白（随字体与 DPI 变）
+static int g_treeHoverBox = -1;    // 鼠标悬停的复选框所在行（-1 = 没有）
+static HFONT g_treeFont = nullptr;
+static void FillRoundRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border);
+static void Log(const wchar_t* fmt, ...);
 
-// 当前所选行的行号（以选区终点所在行为准）；光标落在末尾空行或列表为空时返回 -1
-static int TreeLineOfCaret()
+static bool TreeRowChecked(size_t i)
 {
-    if (!hList || g_treePids.empty()) return -1;
-    DWORD start = 0, end = 0;
-    SendMessageW(hList, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
-    LRESULT line = SendMessageW(hList, EM_LINEFROMCHAR, (WPARAM)end, 0);
-    if (line < 0 || (size_t)line >= g_treePids.size()) return -1;
-    return (int)line;
+    return g_treeRows[i].isMain || !g_excludedPids.count(g_treeRows[i].pid);
 }
 
-// 把当前行整行选中，看起来就和列表框的选中行一样。
-static bool g_treeSelBusy = false;
-static void SelectTreeLine()
+static int TreePageRows(HWND h)
 {
-    if (g_treeSelBusy || !hList) return;
-    // 按住鼠标拖动选字时不干预，松手后再对齐到整行
-    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) return;
-    int line = TreeLineOfCaret();
-    if (line < 0) return;
-    LRESULT start = SendMessageW(hList, EM_LINEINDEX, (WPARAM)line, 0);
-    LRESULT next = SendMessageW(hList, EM_LINEINDEX, (WPARAM)(line + 1), 0);
-    LRESULT len = SendMessageW(hList, WM_GETTEXTLENGTH, 0, 0);
-    LRESULT end = (next > start) ? next - 2 : len;     // -2：去掉行尾的 \r\n
-    if (end < start) end = start;
-    DWORD s = 0, e = 0;
-    SendMessageW(hList, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
-    if (s == (DWORD)start && e == (DWORD)end) return;   // 已经是整行，不再重设（避免通知回环）
-    g_treeSelBusy = true;
-    SendMessageW(hList, EM_SETSEL, (WPARAM)start, (LPARAM)end);
-    g_treeSelBusy = false;
+    RECT rc;
+    GetClientRect(h, &rc);
+    int n = rc.bottom / g_treeRowH;
+    return n < 1 ? 1 : n;
 }
 
-static void RefreshTreeUi()
+static int TreeMaxTop(HWND h)
 {
-    DWORD keepPid = 0;
-    int selLine = TreeLineOfCaret();           // 重建后尽量还原原来选中的那一行
-    if (selLine >= 0) keepPid = g_treePids[selLine];
-
-    g_treePids.clear();
-    g_treeLines.clear();
-    std::wstring text;
-    std::vector<ProcInfo> tree = BuildTree(g_targetPid);
-    for (const auto& p : tree) {
-        wchar_t line[512];
-        if (p.pid == g_targetPid)
-            swprintf_s(line, 512, L"%lu  %s  <- 主进程", p.pid, p.name.c_str());
-        else
-            swprintf_s(line, 512, L"%lu  %s", p.pid, p.name.c_str());
-        text += line;
-        text += L"\r\n";
-        g_treePids.push_back(p.pid);
-        g_treeLines.push_back(line);
-    }
-    SetWindowTextW(hList, text.c_str());       // 会触发 EN_CHANGE，WM_COMMAND 里按 IDC_TREE 排除，不会误触发自动保存
-
-    if (keepPid) {
-        for (size_t i = 0; i < g_treePids.size(); ++i) {
-            if (g_treePids[i] == keepPid) {
-                LRESULT a = SendMessageW(hList, EM_LINEINDEX, (WPARAM)i, 0);
-                LRESULT b = SendMessageW(hList, EM_LINEINDEX, (WPARAM)(i + 1), 0);
-                if (b < a) b = SendMessageW(hList, WM_GETTEXTLENGTH, 0, 0); else b -= 2;
-                SendMessageW(hList, EM_SETSEL, (WPARAM)a, (LPARAM)b);
-                break;
-            }
-        }
-    }
-    wchar_t txt[160];
-    swprintf_s(txt, 160, L"进程树 · %zu 个进程", tree.size());
-    SetWindowTextW(hTreeLabel, txt);
+    int m = (int)g_treeRows.size() - TreePageRows(h);
+    return m < 0 ? 0 : m;
 }
 
-// 从进程树中移除所选进程：本次绑定期间不再冻结它（主进程不可移除）
-static void RemoveSelectedFromTree()
+// 把范围与位置同步给系统滚动条，并把 g_treeTop 夹进合法范围
+static void TreeSyncScroll(HWND h)
 {
-    int idx = TreeLineOfCaret();
-    if (idx < 0) { Log(L"请先在进程树列表里点选一个进程，再点「移除所选」。"); return; }
-    DWORD pid = g_treePids[idx];
-    if (pid == g_targetPid) {
-        Log(L"主进程是监控与恢复的锚点，不能单独移除；若要整个放弃这个目标，请点「解除绑定」。");
-        return;
-    }
+    int rows = (int)g_treeRows.size();
+    int page = TreePageRows(h);
+    if (g_treeTop > TreeMaxTop(h)) g_treeTop = TreeMaxTop(h);
+    SCROLLINFO si = { sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS };
+    si.nMin = 0;
+    si.nMax = rows > 0 ? rows - 1 : 0;
+    si.nPage = (UINT)page;
+    si.nPos = g_treeTop;
+    SetScrollInfo(h, SB_VERT, &si, TRUE);
+}
 
-    std::wstring line = g_treeLines[idx];   // 刷新会重建 g_treeLines，日志要用，先拷一份
-    bool wasExtra = g_extraPids.erase(pid) > 0;   // 准星加入的：从追加名单里摘掉
-    if (!wasExtra) g_excludedPids.insert(pid);    // 目标树自带的：加入排除名单
+static void TreeSetTop(HWND h, int top)
+{
+    if (top < 0) top = 0;
+    if (top > TreeMaxTop(h)) top = TreeMaxTop(h);
+    if (top == g_treeTop) return;
+    g_treeTop = top;
+    SCROLLINFO si = { sizeof(si), SIF_POS };
+    si.nPos = top;
+    SetScrollInfo(h, SB_VERT, &si, TRUE);
+    InvalidateRect(h, nullptr, FALSE);
+}
 
-    // 若该进程当前正被冻结，立即解冻，避免"已移除却仍被挂起"
-    EnterCriticalSection(&g_cs);
+static void TreeEnsureVisible(HWND h, int row)
+{
+    if (row < g_treeTop) TreeSetTop(h, row);
+    else if (row >= g_treeTop + TreePageRows(h)) TreeSetTop(h, row - TreePageRows(h) + 1);
+}
+
+// 若该进程当前正被冻结，立即解冻，避免"取消了勾选却仍被挂起"
+static void ResumePidIfFrozen(DWORD pid)
+{
     bool wasFrozen = false;
+    EnterCriticalSection(&g_cs);
     for (size_t i = 0; i < g_frozenPids.size(); i++) {
         if (g_frozenPids[i] == pid) {
             g_frozenPids.erase(g_frozenPids.begin() + i);
@@ -939,9 +915,252 @@ static void RemoveSelectedFromTree()
         HANDLE h = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
         if (h) { if (pNtResume) pNtResume(h); CloseHandle(h); }
     }
+}
 
-    RefreshTreeUi();
-    Log(L"已从进程树移除 %s，本次绑定期间不再冻结它。", line.c_str());
+static void TreeToggle(HWND h, size_t i)
+{
+    if (i >= g_treeRows.size()) return;
+    const ProcRow& row = g_treeRows[i];
+    if (row.isMain) {
+        Log(L"主进程是监控与恢复的锚点，始终参与冻结；若要整个放弃这个目标，请点「解除绑定」。");
+        return;
+    }
+    if (TreeRowChecked(i)) {
+        g_excludedPids.insert(row.pid);
+        ResumePidIfFrozen(row.pid);
+        Log(L"已取消勾选 %s(PID %lu)，本次绑定期间不再冻结它。", row.name.c_str(), row.pid);
+    } else {
+        g_excludedPids.erase(row.pid);
+        Log(L"已勾选 %s(PID %lu)，失焦时会一起冻结。", row.name.c_str(), row.pid);
+    }
+    InvalidateRect(h, nullptr, FALSE);
+}
+
+static int TreeCheckBoxX() { return Scale(12); }
+static int TreeCheckBoxSize() { return Scale(16); }
+
+static bool TreePointOnBox(int x, int y)
+{
+    int row = y / g_treeRowH + g_treeTop;
+    if (y < 0 || row < 0 || row >= (int)g_treeRows.size()) return false;
+    int bx = TreeCheckBoxX(), bs = TreeCheckBoxSize();
+    return x >= bx - Scale(4) && x <= bx + bs + Scale(4);
+}
+
+// 复选框：圆角小方框；勾选时填强调色并画白色对勾。主进程（锁定）用淡化后的强调色。
+static void DrawTreeCheckBox(HDC hdc, const RECT& rc, bool checked, bool locked, bool hot)
+{
+    COLORREF accent = locked ? BlendColor(g_input, g_accent, 55) : g_accent;
+    COLORREF border = checked ? accent : (hot ? g_text : g_textDim);
+    FillRoundRect(hdc, rc, Scale(4), checked ? accent : g_input, border);
+    if (!checked) return;
+    int w = rc.right - rc.left, hh = rc.bottom - rc.top;
+    POINT mk[3] = {
+        { rc.left + w * 26 / 100, rc.top + hh * 52 / 100 },
+        { rc.left + w * 44 / 100, rc.top + hh * 70 / 100 },
+        { rc.left + w * 76 / 100, rc.top + hh * 32 / 100 },
+    };
+    int pw = Scale(2); if (pw < 1) pw = 1;
+    HPEN pen = CreatePen(PS_SOLID, pw, RGB(255, 255, 255));
+    if (pen) {
+        HGDIOBJ op = SelectObject(hdc, pen);
+        Polyline(hdc, mk, 3);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+    }
+}
+
+static void TreePaint(HWND h, HDC hdc)
+{
+    RECT rc;
+    GetClientRect(h, &rc);
+    FillRect(hdc, &rc, g_brInput ? g_brInput : (HBRUSH)GetStockObject(BLACK_BRUSH));
+    HFONT of = g_treeFont ? (HFONT)SelectObject(hdc, g_treeFont) : nullptr;
+    SetBkMode(hdc, TRANSPARENT);
+
+    int rows = (int)g_treeRows.size();
+    int page = TreePageRows(h);
+    int bs = TreeCheckBoxSize(), bx = TreeCheckBoxX(), xText = Scale(38);
+    int xLineR = rc.right - Scale(12);
+    COLORREF hl = BlendColor(g_input, g_accent, 22);
+    COLORREF sep = BlendColor(g_input, g_text, 20);
+    HBRUSH brSep = CreateSolidBrush(sep);
+    HBRUSH brText = CreateSolidBrush(g_text);
+
+    for (int r = g_treeTop; r < rows && r < g_treeTop + page + 1; ++r) {
+        int y = (r - g_treeTop) * g_treeRowH;
+        if (y >= rc.bottom) break;
+        const ProcRow& row = g_treeRows[r];
+
+        // 当前行底色（先画，分隔线与内容压在它上面）
+        if (r == g_treeCur) {
+            RECT bgr = { Scale(4), y + 1, rc.right - Scale(4), min(y + g_treeRowH, rc.bottom) - 1 };
+            if (bgr.bottom > bgr.top && bgr.right > bgr.left)
+                FillRoundRect(hdc, bgr, Scale(6), hl, hl);
+        }
+        // 行顶分隔线；末行再补一条行底线
+        if (brSep) {
+            RECT ln = { bx, y, xLineR, y + 1 };
+            FillRect(hdc, &ln, brSep);
+            if (r == rows - 1) {
+                RECT bt = { bx, y + g_treeRowH - 1, xLineR, y + g_treeRowH };
+                FillRect(hdc, &bt, brSep);
+            }
+        }
+        // 复选框（垂直居中）
+        int cy = y + g_treeRowH / 2;
+        RECT cb = { bx, cy - bs / 2, bx + bs, cy - bs / 2 + bs };
+        DrawTreeCheckBox(hdc, cb, TreeRowChecked((size_t)r), row.isMain, g_treeHoverBox == r);
+
+        // 文本：PID + 名称，主进程带标记
+        wchar_t text[600];
+        if (row.isMain)
+            swprintf_s(text, 600, L"%lu  %s  <- 主进程", row.pid, row.name.c_str());
+        else
+            swprintf_s(text, 600, L"%lu  %s", row.pid, row.name.c_str());
+        RECT tr = { xText, y, xLineR, min(y + g_treeRowH, rc.bottom) };
+        SetTextColor(hdc, g_text);
+        DrawTextW(hdc, text, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    if (brText) DeleteObject(brText);
+    if (brSep) DeleteObject(brSep);
+    if (of) SelectObject(hdc, of);
+}
+
+// 重新测量行高（字体或 DPI 变化后调用）
+static void TreeMeasure(HWND h)
+{
+    HDC dc = GetDC(h);
+    if (!dc) return;
+    HFONT of = g_treeFont ? (HFONT)SelectObject(dc, g_treeFont) : nullptr;
+    TEXTMETRICW tm = { sizeof(tm) };
+    g_treeRowH = (GetTextMetricsW(dc, &tm) && tm.tmHeight > 0 ? tm.tmHeight : 16) + Scale(12);
+    if (of) SelectObject(dc, of);
+    ReleaseDC(h, dc);
+}
+
+static LRESULT CALLBACK ProcListProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(h, &ps);
+        TreePaint(h, hdc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        if (wParam) TreePaint(h, (HDC)wParam);   // 供 PrintWindow 后台截图使用
+        return 0;
+    case WM_SETFONT:
+        g_treeFont = (HFONT)wParam;
+        TreeMeasure(h);
+        TreeSyncScroll(h);
+        if (lParam) InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_GETFONT:
+        return (LRESULT)g_treeFont;
+    case WM_SIZE:
+        TreeSyncScroll(h);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        int d = (short)HIWORD(wParam);
+        int steps = d / WHEEL_DELTA;
+        if (steps == 0) steps = d > 0 ? 1 : -1;
+        TreeSetTop(h, g_treeTop - steps * 3);
+        return 0;
+    }
+    case WM_VSCROLL: {
+        int page = TreePageRows(h);
+        switch (LOWORD(wParam)) {
+        case SB_LINEUP:     TreeSetTop(h, g_treeTop - 1); break;
+        case SB_LINEDOWN:   TreeSetTop(h, g_treeTop + 1); break;
+        case SB_PAGEUP:     TreeSetTop(h, g_treeTop - page); break;
+        case SB_PAGEDOWN:   TreeSetTop(h, g_treeTop + page); break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: TreeSetTop(h, HIWORD(wParam)); break;
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        SetFocus(h);
+        int x = (int)(short)LOWORD(lParam), y = (int)(short)HIWORD(lParam);
+        int row = y / g_treeRowH + g_treeTop;
+        if (y < 0 || row < 0 || row >= (int)g_treeRows.size()) return 0;
+        g_treeCur = row;
+        if (TreePointOnBox(x, y)) TreeToggle(h, (size_t)row);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int x = (int)(short)LOWORD(lParam), y = (int)(short)HIWORD(lParam);
+        int hb = TreePointOnBox(x, y) ? (y / g_treeRowH + g_treeTop) : -1;
+        if (hb != g_treeHoverBox) { g_treeHoverBox = hb; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_treeHoverBox != -1) { g_treeHoverBox = -1; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    case WM_KEYDOWN: {
+        int rows = (int)g_treeRows.size();
+        if (rows == 0) return 0;
+        int page = TreePageRows(h);
+        if (g_treeCur < 0 || g_treeCur >= rows) g_treeCur = g_treeTop < rows ? g_treeTop : rows - 1;
+        if (wParam == VK_SPACE) { TreeToggle(h, (size_t)g_treeCur); return 0; }
+        switch (wParam) {
+        case VK_UP:   if (g_treeCur > 0) --g_treeCur; break;
+        case VK_DOWN: if (g_treeCur < rows - 1) ++g_treeCur; break;
+        case VK_PRIOR: g_treeCur = g_treeTop - page; if (g_treeCur < 0) g_treeCur = 0; break;
+        case VK_NEXT:  g_treeCur = g_treeTop + page * 2 - 1; if (g_treeCur > rows - 1) g_treeCur = rows - 1; break;
+        case VK_HOME:  g_treeCur = 0; break;
+        case VK_END:   g_treeCur = rows - 1; break;
+        default: return 0;
+        }
+        TreeEnsureVisible(h, g_treeCur);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS | DLGC_WANTCHARS;
+    }
+    return DefWindowProcW(h, msg, wParam, lParam);
+}
+
+static void RefreshTreeUi()
+{
+    DWORD curPid = (g_treeCur >= 0 && g_treeCur < (int)g_treeRows.size()) ? g_treeRows[g_treeCur].pid : 0;
+    g_treeRows.clear();
+    // 取消勾选的进程仍留在列表里，只是不参与冻结（冻结侧用的是带排除的 BuildTree）
+    std::vector<ProcInfo> tree = BuildTree(g_targetPid, false);
+    int checked = 0;
+    for (const auto& p : tree) {
+        ProcRow r;
+        r.pid = p.pid;
+        r.name = p.name;
+        r.isMain = (p.pid == g_targetPid);
+        g_treeRows.push_back(r);
+    }
+    for (size_t i = 0; i < g_treeRows.size(); ++i)
+        if (TreeRowChecked(i)) ++checked;
+
+    g_treeCur = -1;                 // 当前行尽量留在原来的进程上
+    if (curPid)
+        for (size_t i = 0; i < g_treeRows.size(); ++i)
+            if (g_treeRows[i].pid == curPid) { g_treeCur = (int)i; break; }
+    if (g_treeCur < 0 && !g_treeRows.empty()) g_treeCur = 0;
+    if (hList) {
+        if (g_treeCur >= 0) TreeEnsureVisible(hList, g_treeCur);
+        TreeSyncScroll(hList);
+        InvalidateRect(hList, nullptr, FALSE);
+    }
+
+    wchar_t txt[160];
+    if (tree.empty())
+        swprintf_s(txt, 160, L"进程树 · 0 个进程");
+    else
+        swprintf_s(txt, 160, L"进程树 · %zu 个进程，%d 个参与冻结", tree.size(), checked);
+    SetWindowTextW(hTreeLabel, txt);
 }
 
 // 解除绑定：先恢复所有冻结进程，再清空目标与进程树，回到"未捕获"状态
@@ -967,9 +1186,9 @@ static void UnbindTarget()
     g_awayTick = 0;
     g_cachedTree.clear();
     g_treeTick = 0;
-    SetWindowTextW(hList, L"");
-    g_treePids.clear();
-    g_treeLines.clear();
+    g_treeRows.clear();
+    g_treeCur = -1;
+    if (hList) { TreeSyncScroll(hList); InvalidateRect(hList, nullptr, FALSE); }
     SetCtrlText(hProc, L"");
     SetCtrlText(hPidEdit, L"");
     SetCtrlText(hTitle, L"");
@@ -1923,10 +2142,6 @@ static LRESULT CALLBACK FluentCtlProc(HWND h, UINT msg, WPARAM wParam, LPARAM lP
         DrawCtlBorder(h);
         return r;
     }
-    case WM_LBUTTONUP:   // 鼠标点选 / 拖选结束：对齐到整行
-    case WM_KEYUP:       // 方向键 / Home / End / 翻页键移动光标后：对齐到整行
-        if (h == hList) { CallWindowProcW(old, h, msg, wParam, lParam); SelectTreeLine(); return 0; }
-        break;
     case WM_MOUSEMOVE:
         if (it != g_fluentCtls.end() && !it->second.hovered) {
             it->second.hovered = true;
@@ -2108,11 +2323,10 @@ static void BuildUi(HWND hwnd)
     int boxY = lblRowY + H_LABEL + 6;
     int boxH = (CARD2_Y + CARD2_H) - PAD_CARD - boxY;
 
-    hTreeLabel = MakeStatic(hwnd, L"进程树", L, lblRowY, colW - 104, H_LABEL, g_fontSmall, true);
-    hBtnRemove = MakeButton(hwnd, L"移除所选", L + colW - 100, lblRowY - 2, 100, 22, IDC_BTN_REMOVE, false);
-    // 只读多行文本框当列表用（原因见 RefreshTreeUi 上方的说明）
-    hList = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+    hTreeLabel = MakeStatic(hwnd, L"进程树", L, lblRowY, colW, H_LABEL, g_fontSmall, true);
+    // 自绘的复选列表（类定义见「进程树复选列表」一节），滚动条是系统的 WS_VSCROLL
+    hList = CreateWindowExW(0, L"GASProcList", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP,
         Scale(L), Scale(boxY), Scale(colW), Scale(boxH), hwnd, (HMENU)(INT_PTR)IDC_TREE, g_hInst, nullptr);
 
     MakeStatic(hwnd, L"消息", col2L, lblRowY, colW, H_LABEL, g_fontSmall, true);
@@ -2376,7 +2590,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         bool onCard = (GetPropW(ctl, L"surf") != nullptr);
         SetTextColor(hdc, dim ? g_textDim : g_text);
         if (msg == WM_CTLCOLORSTATIC) {
-            // 只读 EDIT（消息框/进程树/进程名/PID/窗口标题）必须用不透明底色：
+            // 只读 EDIT（消息框/进程名/PID/窗口标题）必须用不透明底色：
             // 若用 TRANSPARENT，控件滚动或重绘时不会擦除旧行，会叠字、残影。
             wchar_t cls[16] = { 0 };
             GetClassNameW(ctl, cls, 16);
@@ -2415,7 +2629,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             return 0;
         case IDC_BTN_BIND: OnManualBind(); return 0;
-        case IDC_BTN_REMOVE: RemoveSelectedFromTree(); return 0;
         case IDC_BTN_UNBIND: UnbindTarget(); return 0;
         case IDC_BTN_PAUSE: ToggleMonitoring(); return 0;
         case IDC_BTN_RESUME: StartResume(true); return 0;
@@ -2428,8 +2641,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_PAUSE: ToggleMonitoring(); return 0;
         case IDM_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
         }
-        // 进程树文本框的 EN_CHANGE 来自程序自己刷新内容，不触发自动保存
-        if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) != IDC_TREE && !g_loadingUi) SaveSettingsFromUi();
+        if (HIWORD(wParam) == EN_CHANGE && !g_loadingUi) SaveSettingsFromUi();
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_LAUNCHER) {
             OnCheckboxClick(hChkLauncher);
         }
@@ -2637,6 +2849,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     wcSeg.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wcSeg.lpszClassName = L"GASThemeSeg";
     RegisterClassExW(&wcSeg);
+
+    WNDCLASSEXW wcList = {};
+    wcList.cbSize = sizeof(wcList);
+    wcList.lpfnWndProc = ProcListProc;       // 进程树复选列表（背景与内容全部自绘）
+    wcList.hInstance = hInst;
+    wcList.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wcList.lpszClassName = L"GASProcList";
+    RegisterClassExW(&wcList);
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
