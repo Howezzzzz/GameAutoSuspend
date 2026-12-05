@@ -865,6 +865,20 @@ static int TreeMaxTop(HWND h)
     return m < 0 ? 0 : m;
 }
 
+// 标题里的「N 个进程，M 个参与冻结」：勾选状态一变就要跟着变
+static void TreeUpdateLabel()
+{
+    int checked = 0;
+    for (size_t i = 0; i < g_treeRows.size(); ++i)
+        if (TreeRowChecked(i)) ++checked;
+    wchar_t txt[160];
+    if (g_treeRows.empty())
+        swprintf_s(txt, 160, L"进程树 · 0 个进程");
+    else
+        swprintf_s(txt, 160, L"进程树 · %zu 个进程，%d 个参与冻结", g_treeRows.size(), checked);
+    SetWindowTextW(hTreeLabel, txt);
+}
+
 // 把范围与位置同步给系统滚动条，并把 g_treeTop 夹进合法范围
 static void TreeSyncScroll(HWND h)
 {
@@ -934,6 +948,7 @@ static void TreeToggle(HWND h, size_t i)
         Log(L"已勾选 %s(PID %lu)，失焦时会一起冻结。", row.name.c_str(), row.pid);
     }
     InvalidateRect(h, nullptr, FALSE);
+    TreeUpdateLabel();
 }
 
 static int TreeCheckBoxX() { return Scale(12); }
@@ -1133,7 +1148,6 @@ static void RefreshTreeUi()
     g_treeRows.clear();
     // 取消勾选的进程仍留在列表里，只是不参与冻结（冻结侧用的是带排除的 BuildTree）
     std::vector<ProcInfo> tree = BuildTree(g_targetPid, false);
-    int checked = 0;
     for (const auto& p : tree) {
         ProcRow r;
         r.pid = p.pid;
@@ -1141,9 +1155,6 @@ static void RefreshTreeUi()
         r.isMain = (p.pid == g_targetPid);
         g_treeRows.push_back(r);
     }
-    for (size_t i = 0; i < g_treeRows.size(); ++i)
-        if (TreeRowChecked(i)) ++checked;
-
     g_treeCur = -1;                 // 当前行尽量留在原来的进程上
     if (curPid)
         for (size_t i = 0; i < g_treeRows.size(); ++i)
@@ -1155,12 +1166,7 @@ static void RefreshTreeUi()
         InvalidateRect(hList, nullptr, FALSE);
     }
 
-    wchar_t txt[160];
-    if (tree.empty())
-        swprintf_s(txt, 160, L"进程树 · 0 个进程");
-    else
-        swprintf_s(txt, 160, L"进程树 · %zu 个进程，%d 个参与冻结", tree.size(), checked);
-    SetWindowTextW(hTreeLabel, txt);
+    TreeUpdateLabel();
 }
 
 // 解除绑定：先恢复所有冻结进程，再清空目标与进程树，回到"未捕获"状态
