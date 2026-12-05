@@ -115,6 +115,7 @@ static HWND g_targetHwnd = nullptr;
 static std::vector<DWORD> g_frozenPids;
 static DWORD g_awayTick = 0;
 static DWORD g_treeTick = 0;
+static DWORD g_targetGen = 0;   // 目标代数：BindTo / UnbindTarget 每次换目标 +1，供在途的冻结线程识别"目标已换"
 static std::vector<ProcInfo> g_cachedTree;
 static std::set<DWORD> g_excludedPids;   // 用户在进程树列表里手动移除的 PID（不参与冻结）
 static std::set<DWORD> g_extraPids;      // 用准星拖拽手动加入进程树的 PID（不属目标树也纳入冻结）
@@ -754,6 +755,25 @@ static std::vector<ProcInfo> Snapshot()
     return list;
 }
 
+// 父子关系校验：th32ParentProcessID 只是进程创建时记下的一个数字，父进程退出后该 PID
+// 可能被无关进程复用。仅凭 PID 会把新进程误认成"启动器/父进程"——默认还会连带冻结它的
+// 全部子进程。真正的父进程，创建时间必然不晚于子进程。
+// 查不到创建时间（无权限打开任一方）时保持原行为，视为成立，避免误删真实的子进程。
+static bool IsPlausibleParent(DWORD childPid, DWORD parentPid)
+{
+    if (parentPid == 0 || parentPid == childPid) return false;
+    HANDLE hc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, childPid);
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentPid);
+    if (!hc || !hp) { if (hc) CloseHandle(hc); if (hp) CloseHandle(hp); return true; }
+    FILETIME childCreate = {}, parentCreate = {}, ft = {};
+    bool ok = GetProcessTimes(hc, &childCreate, &ft, &ft, &ft, &ft) &&
+              GetProcessTimes(hp, &parentCreate, &ft, &ft, &ft, &ft);
+    CloseHandle(hc);
+    CloseHandle(hp);
+    if (!ok) return true;
+    return CompareFileTime(&parentCreate, &childCreate) <= 0;
+}
+
 static std::vector<ProcInfo> BuildTree(DWORD target, bool applyExclusion = true)
 {
     std::vector<ProcInfo> result;
@@ -779,7 +799,7 @@ static std::vector<ProcInfo> BuildTree(DWORD target, bool applyExclusion = true)
         auto it = byPid.find(cur);
         if (it != byPid.end()) chosen[cur] = it->second;
         for (const auto& p : all)
-            if (p.parent == cur) q.push_back(p.pid);
+            if (p.parent == cur && IsPlausibleParent(p.pid, cur)) q.push_back(p.pid);
     }
 
     DWORD walk = target;
@@ -790,7 +810,7 @@ static std::vector<ProcInfo> BuildTree(DWORD target, bool applyExclusion = true)
         DWORD par = it->second.parent;
         if (par == 0 || par == walk || !seenParent.insert(par).second) break;
         auto pit = byPid.find(par);
-        if (pit != byPid.end() && !IsForbiddenName(pit->second.name)) {
+        if (pit != byPid.end() && !IsForbiddenName(pit->second.name) && IsPlausibleParent(walk, par)) {
             chosen[par] = pit->second;
             if (IncludeLauncher()) {
                 for (const auto& p : all)
@@ -887,10 +907,16 @@ static void RemoveSelectedFromTree()
 
 // 解除绑定：先恢复所有冻结进程，再清空目标与进程树，回到"未捕获"状态
 static void ResumeAllImmediate();   // 定义在下方（挂起/恢复一节）
+static bool WaitForWorkersIdle(DWORD maxWaitMs = 2000);
 
 static void UnbindTarget()
 {
     if (!g_captured) { Log(L"当前没有绑定任何目标。"); return; }
+    // 先作废在途的冻结线程并等它收尾，再解冻，避免"解除绑定后它才把游戏挂起"
+    EnterCriticalSection(&g_cs);
+    ++g_targetGen;
+    LeaveCriticalSection(&g_cs);
+    WaitForWorkersIdle();
     // 解冻所有仍挂起的进程，避免"解除绑定后进程还冻着"
     ResumeAllImmediate();
     g_captured = false;
@@ -914,6 +940,17 @@ static void UnbindTarget()
 // ---------- 挂起 / 恢复 ----------
 static void BindTo(DWORD pid, HWND hwnd)
 {
+    // 【竞态修复】换目标前先做三件事：①作废在途的冻结线程（它在 50ms 内退出，并把刚挂起的进程
+    // 自行恢复）②等工作线程收尾 ③恢复仍被冻结的旧目标。
+    // 旧代码只有「捕获」按钮在点击那一刻检查 g_frozen；若冻结线程当时还在等待/挂起中，
+    // 3 秒后这里直接清空 g_frozenPids——旧游戏已挂起却没有任何记录，应急热键也救不回来。
+    // 手动绑定、准星拖拽同样走这里，一并覆盖。
+    EnterCriticalSection(&g_cs);
+    ++g_targetGen;
+    LeaveCriticalSection(&g_cs);
+    WaitForWorkersIdle();
+    ResumeAllImmediate();
+
     g_targetPid = pid;
     g_targetHwnd = hwnd;
     g_captured = true;
@@ -956,6 +993,30 @@ static void ResumeAllImmediate()
     }
 }
 
+// 本次冻结是否已作废：程序正在退出，或目标在冻结期间被更换/解除绑定
+static bool FreezeCancelled(DWORD gen)
+{
+    EnterCriticalSection(&g_cs);
+    bool cancelled = g_exiting || g_targetGen != gen;
+    LeaveCriticalSection(&g_cs);
+    return cancelled;
+}
+
+// 等待在途的冻结/恢复工作线程收尾（UI 线程调用，最多 maxWaitMs）。
+// 返回 true = 已空闲；false = 超时（调用方仍应照常执行恢复兜底）。
+static bool WaitForWorkersIdle(DWORD maxWaitMs)
+{
+    DWORD deadline = GetTickCount() + maxWaitMs;
+    for (;;) {
+        EnterCriticalSection(&g_cs);
+        bool busy = g_busy;
+        LeaveCriticalSection(&g_cs);
+        if (!busy) return true;
+        if ((int)(GetTickCount() - deadline) >= 0) return false;
+        Sleep(10);
+    }
+}
+
 struct WorkParam { bool restore; };
 
 static DWORD WINAPI FreezeWorker(LPVOID)
@@ -963,11 +1024,27 @@ static DWORD WINAPI FreezeWorker(LPVOID)
     EnterCriticalSection(&g_cs);
     if (!g_captured || g_frozen || g_busy || g_exiting) { LeaveCriticalSection(&g_cs); return 0; }
     g_busy = true;
+    DWORD gen = g_targetGen;   // 记下本次冻结对应的目标代数
     LeaveCriticalSection(&g_cs);
     PostMessageW(g_hwnd, WM_APP_FREEZE_BEGIN, 0, 0);
 
     if (g_targetHwnd && IsWindow(g_targetHwnd)) ShowWindow(g_targetHwnd, SW_MINIMIZE);
-    Sleep(HideDelay());
+    // 【竞态修复】等待期改为 50ms 分片：期间程序退出或目标被更换，立刻放弃本次冻结。
+    // 旧代码 Sleep 期间不检查任何状态——此时退出程序，线程仍会把游戏挂起，
+    // 而程序已经不在，游戏永久挂起（与 README"退出自动恢复"的承诺相悖）。
+    {
+        DWORD deadline = GetTickCount() + (DWORD)HideDelay();
+        while (!FreezeCancelled(gen) && (int)(GetTickCount() - deadline) < 0) Sleep(50);
+    }
+    if (FreezeCancelled(gen)) {
+        Log(L"冻结已取消：程序正在退出或目标已更换。");
+        EnterCriticalSection(&g_cs);
+        g_busy = false;
+        g_awayTick = 0;
+        LeaveCriticalSection(&g_cs);
+        PostMessageW(g_hwnd, WM_APP_FREEZE_DONE, 0, 0);
+        return 0;
+    }
 
     std::vector<ProcInfo> tree = BuildTree(g_targetPid);
     std::vector<DWORD> ok;
@@ -986,9 +1063,20 @@ static DWORD WINAPI FreezeWorker(LPVOID)
             ok.push_back(p.pid);
     }
 
+    // 【竞态修复】提交前再查一次：状态已变就把刚挂起的进程原样恢复，不留悬空
+    bool cancelled = FreezeCancelled(gen);
+    if (cancelled) {
+        for (DWORD pid : ok) {
+            HANDLE h = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
+            if (h) { if (pNtResume) pNtResume(h); CloseHandle(h); }
+        }
+        Log(L"冻结已取消（程序正在退出或目标已更换），已挂起的 %u 个进程已恢复。", (unsigned int)ok.size());
+        ok.clear();
+    }
+
     EnterCriticalSection(&g_cs);
     if (ok.empty()) {
-        Log(L"冻结失败：没有任何进程被成功挂起（权限不足或进程受保护）。");
+        if (!cancelled) Log(L"冻结失败：没有任何进程被成功挂起（权限不足或进程受保护）。");
         PostMessageW(g_hwnd, WM_APP_FREEZE_DONE, 0, 0);
     } else {
         g_frozenPids = ok;
@@ -2816,8 +2904,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case IDC_BTN_CAPTURE:
-            // 若旧目标仍被冻结，先恢复，避免 BindTo 换目标后旧进程永久冻结
-            if (g_frozen) ResumeAllImmediate();
+            // 旧目标若仍被冻结，由 OnCaptureDone → BindTo 统一恢复（含冻结线程在途的情况）
             g_capturing = true;
             ShowWindow(hwnd, SW_HIDE);
             g_captureCount = 3;
@@ -2974,11 +3061,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return TRUE;
 
     case WM_ENDSESSION:
-        if (wParam) ResumeAllImmediate();
+        if (wParam) {
+            // 先让在途的冻结线程作废并收尾（它会自行恢复刚挂起的进程），再兜底恢复全部
+            g_exiting = true;
+            WaitForWorkersIdle();
+            ResumeAllImmediate();
+        }
         return 0;
 
     case WM_CLOSE:
+        // 【竞态修复】旧代码在冻结线程还在等待/挂起时直接退出：冻结列表此时是空的，
+        // ResumeAllImmediate 无事可做，线程随后挂起游戏而程序已经不在 → 游戏永久挂起。
         g_exiting = true;
+        WaitForWorkersIdle();
         ResumeAllImmediate();
         DestroyWindow(hwnd);
         return 0;
@@ -3019,6 +3114,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
         if (wcsstr(lpCmdLine, L"--no-hooks")) g_noHooks = true;        // 不装全局鼠标钩子
         if (wcsstr(lpCmdLine, L"--force-hover=scrollbar")) g_forceHover = true;
         g_themeFromCmd = (wcsstr(lpCmdLine, L"--force-theme") != nullptr);
+    }
+
+    // 【单实例保护】双开会注册两个托盘图标、各挂起一次（挂起计数叠加），
+    // 先退出的实例只恢复一次，游戏仍处于挂起状态。发现已有实例时直接退出。
+    HANDLE hSingleInstance = CreateMutexW(nullptr, TRUE, L"Local\\GameAutoSuspendNative.SingleInstance");
+    bool alreadyRunning = !hSingleInstance || GetLastError() == ERROR_ALREADY_EXISTS;
+    if (alreadyRunning) {
+        if (!g_offscreen)   // 自动化验证模式绝不弹窗
+            MessageBoxW(nullptr, L"游影小憩已经在运行，请勿重复打开。主窗口在任务栏右下角的托盘图标处。",
+                L"GameAutoSuspend", MB_ICONINFORMATION | MB_OK);
+        if (hSingleInstance) CloseHandle(hSingleInstance);
+        return 2;
     }
 
     // 主题模式：命令行 --force-theme 优先；否则读配置 ThemeMode（0 跟随 / 1 浅色 / 2 深色）
@@ -3150,5 +3257,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
             DrawCtlBorder(msg.hwnd);
     }
     DeleteCriticalSection(&g_cs);
+    if (hSingleInstance) { ReleaseMutex(hSingleInstance); CloseHandle(hSingleInstance); }
     return 0;
 }
