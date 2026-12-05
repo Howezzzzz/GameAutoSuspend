@@ -14,7 +14,7 @@
 - **退出/注销/关机自动恢复**：不会因为程序退出或系统关机把游戏永久挂起
 - **单实例运行**：重复打开时提示并退出，避免两个实例重复挂起、恢复不彻底
 - **主题选择器**：右上角分段滑块「浅色 / 深色 / 跟随系统」，点哪段滑块滑到哪段；跟随系统时自动跟随 Windows 明暗变化，选择会记住
-- **Windows 11 Fluent 界面**：圆角控件、Mica 背景、深色滚动条、深浅两套配色
+- **Windows 11 Fluent 界面**：圆角控件、Mica 背景、深浅两套配色；滚动条使用系统原生样式
 
 ## 快速开始
 
@@ -41,7 +41,7 @@ build_native.bat
 ## 项目结构
 
 ```
-GameAutoSuspendNative.cpp      原生版全部源码（Win32 + GDI，约 3000 行）
+GameAutoSuspendNative.cpp      原生版全部源码（Win32 + GDI，约 2600 行）
 GameAutoSuspendNative.rc       图标资源
 GameAutoSuspendNative.exe.manifest   requireAdministrator
 build_native.bat               一键编译脚本（含图标解码）
@@ -58,7 +58,6 @@ docs/DESIGN_SPEC.md            界面设计规范
 | `--offscreen` | 启动即把窗口移到屏幕外，`WM_WINDOWPOSCHANGING` 硬保护防止移回；窗口永不出现在屏幕上 |
 | `--no-hooks` | 不安装 `WH_MOUSE_LL` 全局鼠标钩子 |
 | `--force-theme=dark\|light` | 启动时强制配色，优先级高于配置文件里的主题模式（不读写系统主题） |
-| `--force-hover=scrollbar` | 强制滚动条覆盖层按悬停态绘制 |
 | `WM_APP+100` | 运行中切换主题，`wParam` 0=light / 1=dark / 2=跟随系统；会覆盖 `--force-theme` 的启动值（改的是实际主题模式） |
 | `WM_APP+101` | 模拟跨屏 DPI 变化，`wParam` = 新 DPI（无指针，便于后台验证） |
 
