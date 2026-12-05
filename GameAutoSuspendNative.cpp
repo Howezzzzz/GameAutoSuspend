@@ -1515,6 +1515,16 @@ static COLORREF SurfaceColorForCtl(HWND h)
 // 现在直接读 GetScrollBarInfo(h, OBJID_VSCROLL) 的 xyThumbTop / xyThumbBottom
 // （系统给的就是滑块矩形），drawing 与 hit-test 天然逐像素一致。
 // 浅色主题直接不画，保持系统样式（浅色下滚动条不该变黑）。
+// ---- 深色滚动条状态（v1.16：单一来源，修"悬停/拖动时两色来回跳"）----
+// 覆盖窗每拍由 UpdateScrollbarOverlays 算好 hover/pressed 存入 g_sbOverlayPrev，
+// 绘制函数只读它，不再各自 GetCursorPos/GetKeyState。否则"判定是否重绘"与
+// "实际取色"是两次独立读取：光标在条带边缘或拖动时会取到不同结果，闪跳两色。
+// 定义上移到这里，是因为 PaintScrollbarOverride / ScrollbarThumbColor 都要读它。
+static HWND g_sbOverlay[2] = { nullptr, nullptr };      // [0]=hList, [1]=hMsg
+static HWND g_sbOverlayTarget[2] = { nullptr, nullptr };
+static bool g_sbOverlayBroken = false;
+struct SbOverlayState { RECT rect; int pos; int maxv; int page; bool hover; bool pressed; bool visible; };
+static SbOverlayState g_sbOverlayPrev[2] = {};   // 每拍末尾已写为当前帧状态，绘制直接读
 static COLORREF ScrollbarThumbColor(HWND ctl);   // 定义见下方（三态取色）
 
 static void DrawScrollbarArrow(HDC hdc, const RECT& btn, bool up, COLORREF color)
@@ -1546,28 +1556,56 @@ static void DrawScrollbarArrow(HDC hdc, const RECT& btn, bool up, COLORREF color
     if (pen) DeleteObject(pen);
 }
 
+// 滚动条条带的物理宽度必须恒定取系统度量，不能用「窗口宽 − 客户区宽」。
+// LISTBOX/EDIT 的滚动条随内容量、鼠标悬停在「占位 / overlay 不占位」间切换，
+// 客户区右边界随之在 633↔667 跳（实测），差值会让覆盖窗时粗时细、时隐时现。
+static int ScrollbarStripWidth(HWND ctl)
+{
+    typedef int (WINAPI* PFN_GSMFD)(int, UINT);
+    typedef UINT(WINAPI* PFN_GDFW)(HWND);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    PFN_GSMFD pGsmfd = u32 ? (PFN_GSMFD)GetProcAddress(u32, "GetSystemMetricsForDpi") : nullptr;
+    PFN_GDFW pGdfw = u32 ? (PFN_GDFW)GetProcAddress(u32, "GetDpiForWindow") : nullptr;
+    UINT dpi = pGdfw ? pGdfw(ctl) : g_dpi;
+    int sw = pGsmfd ? pGsmfd(SM_CXVSCROLL, dpi) : Scale(17);
+    if (sw < 4) sw = Scale(17);
+    return sw;
+}
+
+// 全局统一细滚动条（v1.17）：交互仍全走系统滚动条（覆盖窗 WM_NCHITTEST→HTTRANSPARENT
+// 穿透），视觉上先用卡片底色盖掉系统经典粗条（带箭头的宽槽），再只画一条细槽 + 细圆角
+// 滑块。深色 / 浅色 / 跟随系统三套主题共用这套绘制，杜绝"深色细条 + 浅色粗条"混用。
 static void PaintScrollbarOverride(HDC hdc, HWND h, int w, int ht)
 {
-    if (!hdc || !g_dark) return;
+    if (!hdc) return;
     if (w <= 4 || ht <= 4) return;
     if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_VSCROLL)) return;
 
-    // 客户区右边界即滚动条左边界（本控件没有 WS_BORDER / WS_EX_CLIENTEDGE）
-    RECT cr;
-    if (!GetClientRect(h, &cr)) return;
-    int sbLeft = cr.right;
+    // 宽度锚点用恒定的系统滚动条宽度，不用会跳变的 cr.right——否则占位切换
+    // 的过渡帧取到中间宽度，覆盖窗/绘制就忽粗忽细。
+    int sw = ScrollbarStripWidth(h);
+    int sbLeft = w - sw;
+    if (sbLeft < 0) sbLeft = 0;
     if (w - sbLeft < 4) return;
 
-    // 上下左右各缩进 1px：那是 DrawCtlBorder 的描边环，别盖掉它
-    RECT sb = { sbLeft, 1, w - 1, ht - 1 };
-    if (sb.right - sb.left < 3 || sb.bottom - sb.top < 8) return;
+    // 但"画不画"必须看系统滚动条此刻是否真占位：内容不足时 LISTBOX 收起滚动条，
+    // 客户区扩展到窗口右缘（cr.right 逼近 w）。此时降级路径（覆盖窗隐藏）若照画
+    // 37px 槽，会盖住本应完整显示的客户区文本。占位时 w-cr.right≈sw，收起时≈0。
+    RECT cr;
+    if (!GetClientRect(h, &cr)) return;
+    if (w - cr.right < sw - 4) return;   // 滚动条未占位 → 不画，露出完整客户区
 
-    HBRUSH trackBr = CreateSolidBrush(g_card);
-    if (trackBr) { FillRect(hdc, &sb, trackBr); DeleteObject(trackBr); }
+    // 上下左右各缩进 1px：那是 DrawCtlBorder 的描边环，别盖掉它。
+    // 先用控件**自身的客户区底色**(g_input)把整条系统粗条盖住（否则带箭头的经典条
+    // 会从细条两侧露出），再在这条"干净底"上只画细槽 + 细滑块。
+    // 必须用 g_input 而非 SurfaceColorForCtl(卡片色)：客户区底色是 g_input，
+    // 填卡片色会让条带与文本区之间出现一条色差带，视觉上就是"右侧空白/白框"。
+    RECT band = { sbLeft, 1, w - 1, ht - 1 };
+    if (band.right - band.left < 3 || band.bottom - band.top < 8) return;
+    HBRUSH surface = CreateSolidBrush(g_input);
+    if (surface) { FillRect(hdc, &band, surface); DeleteObject(surface); }
 
     // ---- 能不能滚 ----
-    // 不能滚（0 条 / 内容不足一屏）时视觉统一为「槽 + 灰箭头、无滑块」，
-    // 不再出现「0 行是纯槽色、恰好一屏却是整条滑块色」两种语义。
     SCROLLINFO si = { sizeof(si) };
     si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
     bool haveSi = GetScrollInfo(h, SB_VERT, &si) != 0;
@@ -1575,48 +1613,36 @@ static void PaintScrollbarOverride(HDC hdc, HWND h, int w, int ht)
     int page = haveSi ? (int)si.nPage : 0;
     bool scrollable = haveSi && si.nMax > si.nMin && page < range;
 
-    // ---- 系统真实布局：箭头区高度 + 滑块矩形 ----
-    SCROLLBARINFO sbi;
-    ZeroMemory(&sbi, sizeof(sbi));
-    sbi.cbSize = sizeof(sbi);
-    bool haveInfo = GetScrollBarInfo(h, OBJID_VSCROLL, &sbi) != 0;
+    // ---- 细条几何：宽 6px@100%DPI（贴右），高贯穿整条，无箭头 ----
+    // 图2的细条是一条窄轨道 + 细滑块、没有上下三角。宽度锚点仍取系统度量换算，
+    // 但这个值是常量，与占位/客户区边界无关，所以三主题、各交互下都恒定。
+    // 必须贴条带右缘（紧贴控件右边框）：贴左会在细条与右边框之间留出约 23px 的
+    // 纯底色空白带，看起来像滚动条右边多了一条空白框。
+    int fineW = Scale(6);
+    if (fineW < 2) fineW = 2;
+    int fineRight = band.right;                 // 贴右：右缘紧贴控件边框，无右侧空白
+    int fineLeft = fineRight - fineW;
+    if (fineLeft < band.left) fineLeft = band.left;
 
-    int arrow = 0;
-    if (haveInfo && sbi.dxyLineButton > 0) {
-        arrow = sbi.dxyLineButton;
-    } else {
-        // 老系统退化：SM_CXVSCROLL 就是箭头按钮的边长（96 DPI 下 17）
-        arrow = Scale(17);
-    }
-    if (arrow < 0) arrow = 0;
-    if (arrow * 2 >= sb.bottom - sb.top) arrow = 0;   // 控件太矮，认了，不画箭头
-
-    COLORREF thumbColor = ScrollbarThumbColor(h);           // 滑块 / 可用箭头（三态）
-    COLORREF dimColor = g_border;                          // 不可滚动时的箭头
-    COLORREF arrowColor = scrollable ? thumbColor : dimColor;
-
-    // 两端箭头按钮（系统照样响应点击，这里只补视觉）
-    if (arrow > 0) {
-        RECT up = { sb.left, sb.top, sb.right, sb.top + arrow };
-        RECT dn = { sb.left, sb.bottom - arrow, sb.right, sb.bottom };
-        DrawScrollbarArrow(hdc, up, true, arrowColor);
-        DrawScrollbarArrow(hdc, dn, false, arrowColor);
-    }
-    if (!scrollable) return;
-
-    // ---- 滑块几何：正向公式（v1.13 定稿，替代"按系统逻辑矩形反推"） ----
-    // 轨道 = 条带内缩两端箭头；滑块长度按页比例、下限一个箭头；偏移按 nPos/span 均分。
-    // 性质：nPos=0 → thumbTop==trackTop；nPos=span → thumbBot==trackBot；
-    //       与系统自绘滑块中心逐位置一致（系统 xyThumb* 报的是 19px 逻辑值，不能直接用）。
-    int trackTop = sb.top + arrow;
-    int trackBot = sb.bottom - arrow;
+    int trackTop = band.top, trackBot = band.bottom;
     int trackLen = trackBot - trackTop;
-    if (trackLen <= 0) return;
+    if (trackLen <= 0 || fineRight - fineLeft < 2) return;
 
+    // 细槽：比客户区底色略深一点点，几乎不可见，只勾出轨道轮廓（图2是暗色细线）。
+    // 可滚 / 不可滚都画这条贯穿细槽，保证是一条完整的细条而不是悬空的滑块色块。
+    COLORREF grooveColor = BlendColor(g_input, g_text, g_dark ? 8 : 6);
+    RECT grooveRect = { fineLeft, trackTop, fineRight, trackBot };
+    HBRUSH groove = CreateSolidBrush(grooveColor);
+    if (groove) { FillRect(hdc, &grooveRect, groove); DeleteObject(groove); }
+    if (!scrollable) return;   // 不可滚：只有细槽，不画滑块
+
+    // 滑块：细圆角胶囊，长度按页比例、下限保证可见；三态取色沿用统一状态源
     if (range < 1) range = 1;
     if (page < 1) page = 1;
     int thumbLen = (int)(((long long)trackLen * page) / range);
-    if (thumbLen < arrow) thumbLen = arrow;
+    int minThumb = Scale(14);                    // 细条也要看得见、拖得住
+    if (minThumb < 8) minThumb = 8;
+    if (thumbLen < minThumb) thumbLen = minThumb;
     if (thumbLen > trackLen) thumbLen = trackLen;
     int span = range - page;
     int ofs = 0;
@@ -1625,15 +1651,13 @@ static void PaintScrollbarOverride(HDC hdc, HWND h, int w, int ht)
     if (ofs < 0) ofs = 0;
     if (ofs > trackLen - thumbLen) ofs = trackLen - thumbLen;
 
-    RECT th = { sb.left, trackTop + ofs, sb.right, trackTop + ofs + thumbLen };
+    RECT th = { fineLeft, trackTop + ofs, fineRight, trackTop + ofs + thumbLen };
     if (th.bottom <= th.top) return;
 
-    // 圆角胶囊：GDI 的 CreateRoundRectRgn 取的是椭圆直径。
-    // 直径取「宽度与高度中较小者」，保证矮滑块也能画成胶囊而不是椭圆/圆点。
-    int dia = (th.right - th.left < th.bottom - th.top) ? (th.right - th.left)
-                                                        : (th.bottom - th.top);
+    // 圆角胶囊直径取滑块宽度，保证是细长胶囊而非圆点
+    int dia = th.right - th.left;
     HRGN rgn = CreateRoundRectRgn(th.left, th.top, th.right + 1, th.bottom + 1, dia, dia);
-    HBRUSH thumb = CreateSolidBrush(thumbColor);
+    HBRUSH thumb = CreateSolidBrush(ScrollbarThumbColor(h));
     if (rgn && thumb) FillRgn(hdc, rgn, thumb);
     if (thumb) DeleteObject(thumb);
     if (rgn) DeleteObject(rgn);
@@ -1653,28 +1677,38 @@ static bool CursorInsideCtl(HWND h, POINT screenPt)
     return PtInRect(&r, screenPt) != 0;
 }
 
-// 滚动条滑块/箭头的三态取色（v1.13）。
+// 滚动条滑块/箭头的三态取色（v1.16）。
 // 覆盖窗把系统滚动条盖住后，系统的悬停高亮/按下变深也看不见了，必须自己补：
 // 静止 85 / 悬停 106 / 按住或拖拽 55（都以 g_card 为底混合 g_text 得到）。
-// 状态来源不用钩子：光标是否落在滚动条条带内 + 左键是否按下，读一次就是。
+// 状态由 UpdateScrollbarOverlays 每拍统一算好存入 g_sbOverlayPrev，本函数只读，
+// 不再现场读光标/按键——否则"判定是否重绘"与"实际取色"是两次独立读取，
+// 光标在条带边缘或拖动时会取到不同结果，在悬停/静止两色之间来回闪跳。
 static COLORREF ScrollbarThumbColor(HWND ctl)
 {
     COLORREF idle = BlendColor(g_card, g_text, 20);      // (85,85,85)
-    RECT wr, cr;
-    if (!ctl || !GetWindowRect(ctl, &wr) || !GetClientRect(ctl, &cr)) return idle;
-    RECT bar = { wr.right - ((wr.right - wr.left) - cr.right), wr.top,
-                 wr.right, wr.bottom };
-    POINT pt;
-    bool over = GetCursorPos(&pt) && PtInRect(&bar, pt);
-    if (g_forceHover) over = true;          // 测试用：不移动真实光标也能验悬停配色
-    if (!over) return idle;
-    if (GetKeyState(VK_LBUTTON) < 0) return BlendColor(g_card, g_text, 6);   // (55,55,55)
-    return BlendColor(g_card, g_text, 30);                                    // (106,106,106)
+    // 降级路径（覆盖窗创建失败）没有心跳驱动，仍现场读光标，行为保持原样
+    if (g_sbOverlayBroken) {
+        RECT wr, cr;
+        if (!ctl || !GetWindowRect(ctl, &wr) || !GetClientRect(ctl, &cr)) return idle;
+        RECT bar = { wr.right - ((wr.right - wr.left) - cr.right), wr.top,
+                     wr.right, wr.bottom };
+        POINT pt;
+        bool over = GetCursorPos(&pt) && PtInRect(&bar, pt);
+        if (g_forceHover) over = true;
+        if (!over) return idle;
+        if (GetKeyState(VK_LBUTTON) < 0) return BlendColor(g_card, g_text, 6);
+        return BlendColor(g_card, g_text, 30);
+    }
+    // 正常路径：只读每拍算好的状态，与 InvalidateRect 的判定同源，保证一帧一致
+    int idx = (ctl == g_sbOverlayTarget[1]) ? 1 : 0;
+    if (!g_sbOverlayPrev[idx].hover) return idle;
+    if (g_sbOverlayPrev[idx].pressed) return BlendColor(g_card, g_text, 6);   // (55,55,55)
+    return BlendColor(g_card, g_text, 30);                                     // (106,106,106)
 }
 
 static void EnsureScrollbarPainted(HWND h)
 {
-    if (!g_dark || !h) return;
+    if (!h) return;   // 三主题统一细条：浅色降级路径也要补绘
     if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_VSCROLL)) return;
     RECT wr;
     if (!GetWindowRect(h, &wr)) return;
@@ -1894,20 +1928,16 @@ static LRESULT CALLBACK ThemeSegProc(HWND h, UINT msg, WPARAM wParam, LPARAM lPa
 //     拖动/箭头/点槽/滚轮/焦点全部保持系统原生行为，我们一个字节都不接管；
 //   · 视觉：滑块与箭头三态（静止/悬停/按住）由我们自己画；
 //   · 降级：创建失败 → 覆盖窗为空 → 仍然走原来的逐像素补绘路径。
-static HWND g_sbOverlay[2] = { nullptr, nullptr };      // [0]=hList, [1]=hMsg
-static HWND g_sbOverlayTarget[2] = { nullptr, nullptr };
-static bool g_sbOverlayBroken = false;
+// 覆盖窗句柄与状态定义已上移到 PaintScrollbarOverride 之前（见上方滚动条一节），
+// 使绘制函数能读 g_sbOverlayPrev 作为 hover/pressed 的单一来源。
 
-struct SbOverlayState { RECT rect; int pos; int maxv; int page; bool hover; bool pressed; bool visible; };
-static SbOverlayState g_sbOverlayPrev[2] = {};
-
-// 该控件的滚动条条带在屏幕坐标下的矩形（宽 = 非客户区那一列）
+// 该控件的滚动条条带在屏幕坐标下的矩形（宽 = 恒定系统滚动条宽度）
 static bool ScrollbarStripRect(HWND ctl, RECT* out)
 {
     if (!ctl || !out) return false;
-    RECT wr, cr;
-    if (!GetWindowRect(ctl, &wr) || !GetClientRect(ctl, &cr)) return false;
-    int sbw = (wr.right - wr.left) - cr.right;
+    RECT wr;
+    if (!GetWindowRect(ctl, &wr)) return false;
+    int sbw = ScrollbarStripWidth(ctl);
     if (sbw < 4) return false;
     out->left = wr.right - sbw;
     out->right = wr.right;
@@ -1915,6 +1945,10 @@ static bool ScrollbarStripRect(HWND ctl, RECT* out)
     out->bottom = wr.bottom;
     return true;
 }
+
+// 覆盖窗上一次绘制时的主题明暗。主题切换后几何与滚动位置都没变，geoChanged 与状态比较
+// 都会判"无需重绘"，覆盖窗就留着上一套主题的像素；启动首次（-1）也靠它保证一定画出来。
+static int g_sbOverlayLastDark = -1;
 
 static void UpdateScrollbarOverlays(HWND root)
 {
@@ -1929,16 +1963,21 @@ static void UpdateScrollbarOverlays(HWND root)
 
         bool show = false;
         int x = 0, y = 0, w = 0, hh = 0;
-        if (g_dark && rootUsable && ctl && IsWindow(ctl) && IsWindowVisible(ctl) &&
+        // 三主题统一细条：浅色也要显示覆盖窗，不再限定 g_dark。
+        if (rootUsable && ctl && IsWindow(ctl) && IsWindowVisible(ctl) &&
             IsWindowEnabled(ctl) && (GetWindowLongPtrW(ctl, GWL_STYLE) & WS_VSCROLL)) {
             RECT wr, cr;
             if (GetClientRect(ctl, &cr) && GetWindowRect(ctl, &wr)) {
                 int sbw = (wr.right - wr.left) - cr.right;
+                // sbw 只用来判断系统滚动条此刻是否占位（内容不足时它会掉到 4）。
+                // 几何宽度/锚点一律用恒定的 sw：拿 sbw 当宽度会在占位切换的过渡帧
+                // 取到 4~38 之间的中间值，覆盖窗就忽粗忽细。
+                int sw = ScrollbarStripWidth(ctl);
                 if (sbw > 6) {
                     // 顶层 popup：直接用屏幕坐标
-                    x = wr.right - sbw;
+                    x = wr.right - sw;       // 锚点固定在窗口右缘 − 恒定条宽
                     y = wr.top + 1;          // 顶部 1px 留给描边环
-                    w = sbw - 1;             // 右侧 1px 留给描边环
+                    w = sw - 1;              // 宽度恒定，右侧 1px 留给描边环
                     hh = cr.bottom - 1;      // 底部 1px 同上
                     if (w > 2 && hh > 2) show = true;
                 }
@@ -1971,6 +2010,9 @@ static void UpdateScrollbarOverlays(HWND root)
         }
         if (g_forceHover) now.hover = true;   // 测试用：不移动鼠标也能验悬停态
 
+        bool themeChanged = (g_sbOverlayLastDark != (g_dark ? 1 : 0));
+        bool forceRepaint = false;
+
         if (geoChanged) {
             // 顶层 popup：插到 owner（主窗口）之后，保证始终压在它上面，
             // 但不会压到别的应用窗口前面（不是 TOPMOST）。
@@ -1979,15 +2021,26 @@ static void UpdateScrollbarOverlays(HWND root)
             if (dia > w) dia = w;
             if (dia > hh) dia = hh;
             if (dia > 0) SetWindowRgn(ov, CreateRoundRectRgn(0, 0, w + 1, hh + 1, dia, dia), TRUE);
-            InvalidateRect(ov, nullptr, FALSE);
+            forceRepaint = true;
         } else {
             SbOverlayState& prev = g_sbOverlayPrev[i];
             if (prev.pos != now.pos || prev.maxv != now.maxv || prev.page != now.page ||
                 prev.hover != now.hover || prev.pressed != now.pressed)
-                InvalidateRect(ov, nullptr, FALSE);
+                forceRepaint = true;
+        }
+        if (themeChanged) forceRepaint = true;
+
+        if (forceRepaint) {
+            InvalidateRect(ov, nullptr, FALSE);
+            // 关键：只 InvalidateRect 是**异步**的——覆盖窗已经显示但首次 WM_PAINT 还没跑，
+            // 这段时间用户看到的是底下带箭头的系统粗滚动条（"首次打开样式不同"的真因）。
+            // 主题切换同理：几何没变时 geoChanged=false，若不强制重画就留着旧主题像素。
+            // UpdateWindow 立刻派发 WM_PAINT，保证覆盖窗在被看到之前就已经画好细条。
+            UpdateWindow(ov);
         }
         g_sbOverlayPrev[i] = now;
     }
+    g_sbOverlayLastDark = g_dark ? 1 : 0;
 }
 
 static LRESULT CALLBACK SbOverlayProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -2073,6 +2126,13 @@ static void DrawCtlBorderTo(HDC hdc, HWND h)
     auto it = g_fluentCtls.find(h);
     bool focused = it != g_fluentCtls.end() && it->second.focused;
     bool hovered = it != g_fluentCtls.end() && it->second.hovered;
+    // 滚动条在控件非客户区，鼠标移进去会触发 WM_MOUSELEAVE 把 hovered 清掉，
+    // 描边色就在"客户区高亮 / 滚动条不高亮"之间来回翻。深色下用同一份滚动条
+    // 状态补回：鼠标在滚动条上时描边保持高亮。浅色不启用，行为完全不变。
+    if (g_dark && !g_sbOverlayBroken && !hovered) {
+        for (int i = 0; i < 2; ++i)
+            if (g_sbOverlayTarget[i] == h && g_sbOverlayPrev[i].hover) { hovered = true; break; }
+    }
     COLORREF line = focused ? g_accent : (hovered ? BlendColor(g_border, g_text, 25) : g_border);
 
     // 描边几何：外圆角矩形（整个窗口）与内圆角矩形（客户区）之间的 1px 环带。
@@ -2114,6 +2174,22 @@ static void DrawCtlBorderTo(HDC hdc, HWND h)
     if (ring) DeleteObject(ring);
     if (inner) DeleteObject(inner);
     if (outer) DeleteObject(outer);
+
+    // v1.18：滚动条覆盖窗可见时，右描边环会压在细条右缘，形成一条把客户区和
+    // 滚动条劈开的竖线（深色黑框 / 浅色白框）。把右侧竖线段抹成所在表面色，
+    // 让它与细条融为一体；上下圆角段(0..rOut / ht-rOut..ht)保留，其余三边不动，
+    // 控件边框因此不会出现缺口。
+    // v1.19：抹除色必须与 PaintScrollbarOverride 的 band 底色同源（g_input）。
+    // 覆盖窗右缘只到控件右缘 -1，最外 1px 归这条抹除段；填卡片色会在细条右侧
+    // 留一条 1px 色差竖线，正是"细条右侧空白"的残留。
+    if (overlayOn) {
+        HBRUSH sb = CreateSolidBrush(g_input);
+        if (sb) {
+            RECT rseg = { w - b, rOut, w, ht - rOut };
+            FillRect(hdc, &rseg, sb);
+            DeleteObject(sb);
+        }
+    }
 }
 
 static void DrawCtlBorder(HWND h)
@@ -2176,12 +2252,20 @@ static LRESULT CALLBACK FluentCtlProc(HWND h, UINT msg, WPARAM wParam, LPARAM lP
     case WM_NCPAINT: {
         // 系统刚把滚动条按浅色画完 → 立刻覆盖成深色，避免一帧浅色闪动
         LRESULT r = CallWindowProcW(old, h, msg, wParam, lParam);
-        RECT wr;
-        if (GetWindowRect(h, &wr)) {
-            HDC hdc = GetWindowDC(h);
-            if (hdc) {
-                PaintScrollbarOverride(hdc, h, wr.right - wr.left, wr.bottom - wr.top);
-                ReleaseDC(h, hdc);
+        // 覆盖窗可见时那条像素由它独占；这里再画一遍是冗余，还可能从圆角缺口
+        // 露出与覆盖窗不同步的颜色。与 DrawCtlBorderTo 的 overlayOn 判定保持一致。
+        bool overlayOn = false;
+        for (int i = 0; i < 2; ++i)
+            if (g_sbOverlayTarget[i] == h && g_sbOverlay[i] && IsWindowVisible(g_sbOverlay[i]))
+                overlayOn = true;
+        if (!overlayOn) {
+            RECT wr;
+            if (GetWindowRect(h, &wr)) {
+                HDC hdc = GetWindowDC(h);
+                if (hdc) {
+                    PaintScrollbarOverride(hdc, h, wr.right - wr.left, wr.bottom - wr.top);
+                    ReleaseDC(h, hdc);
+                }
             }
         }
         return r;
@@ -2673,6 +2757,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         UpdateScrollbarOverlays();          // 控件尺寸变了，覆盖窗要跟着走，不能留缝
         return 0;
 
+    // 覆盖窗是顶层 popup，位置按屏幕坐标算。窗口显示/移动/还原时必须立刻跟一次，
+    // 否则要等心跳慢拍才补上——用户看到的就是"移动窗口后滚动条样式变了"。
+    case WM_SHOWWINDOW:
+    case WM_WINDOWPOSCHANGED:
+    case WM_EXITSIZEMOVE:
+        if (hwnd == g_hwnd) UpdateScrollbarOverlays();
+        break;
+
     case WM_SETTINGCHANGE:
         if (wParam == 0 && lParam &&
             _wcsicmp((const wchar_t*)lParam, L"ImmersiveColorSet") == 0)
@@ -3038,6 +3130,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     ApplyDwmAttributes();
     ShowWindow(g_hwnd, g_offscreen ? SW_SHOWNOACTIVATE : SW_SHOW);
     UpdateWindow(g_hwnd);
+    // 启动补一次覆盖窗同步：CreateScrollbarOverlays 在 WM_CREATE 里跑，那时主窗口
+    // 还没 ShowWindow，UpdateScrollbarOverlays 判 rootUsable=false 把覆盖窗藏了；
+    // 若不在这里补，窗口可见后要等心跳慢拍才显示，启动瞬间露出的是系统粗滚动条。
+    UpdateScrollbarOverlays();
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
