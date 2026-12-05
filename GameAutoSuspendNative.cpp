@@ -107,6 +107,7 @@ static HWND g_targetHwnd = nullptr;
 static std::vector<DWORD> g_frozenPids;
 // 冻结连续失败的退避：整树一个都挂不起（权限不足/进程受保护）时不再每次判定都重试刷日志，
 // 而是按 2→4→8→16→30 秒逐步拉长间隔；冻结成功、用户切回游戏、换目标时清零。
+static DWORD g_awayTick = 0;
 static int g_freezeFailCount = 0;      // 连续失败次数
 static DWORD g_freezeRetryTick = 0;    // 早于这个时刻不再发起冻结（0 = 不限制）
 static void ResetFreezeBackoff() { g_freezeFailCount = 0; g_freezeRetryTick = 0; }
