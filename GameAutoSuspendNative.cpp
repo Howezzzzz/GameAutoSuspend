@@ -381,8 +381,10 @@ static void InitTheme()
 //
 // 实测结论（Win11 26100，225% DPI）：
 //   · 只调 SetWindowTheme(h, L"DarkMode_Explorer") → EDIT 的滚动条变深，LISTBOX 完全无效；
-//   · 再叠加 uxtheme 的未公开导出 SetPreferredAppMode(ForceDark) → LISTBOX 也变深。
-// 所以两层都要做：进程级首选模式负责让系统控件按暗色绘制，窗口级主题负责滚动条部件。
+//   · 再叠加 uxtheme 的未公开导出 SetPreferredAppMode(ForceDark) → EDIT 稳定为深色。
+// 2026-12-05 实测（Win11，v1.17）：LISTBOX 的滚动条在深色模式下仍是白色，两层都做了也没用。
+// 所以进程树已改用只读多行文本框（见 RefreshTreeUi 上方说明），不再依赖这条对 LISTBOX 生效。
+// 两层都要做：进程级首选模式负责让系统控件按暗色绘制，窗口级主题负责滚动条部件。
 enum PreferredAppMode { kAppModeDefault = 0, kAppModeAllowDark = 1, kAppModeForceDark = 2, kAppModeForceLight = 3 };
 typedef PreferredAppMode(WINAPI* PFN_SetPreferredAppMode)(PreferredAppMode);
 typedef BOOL(WINAPI* PFN_AllowDarkModeForWindow)(HWND, BOOL);
@@ -424,7 +426,7 @@ static PFN_FlushMenuThemes GetFlushMenuThemes()
     return fn;
 }
 
-// 进程级：让系统控件（尤其是 LISTBOX 的滚动条）按当前明暗绘制。
+// 进程级：让系统控件（尤其是带滚动条的文本框）按当前明暗绘制。
 static void ApplyProcessColorMode()
 {
     if (PFN_SetPreferredAppMode fn = GetSetPreferredAppMode())
@@ -825,9 +827,59 @@ static bool IsInTree(DWORD pid)
     return false;
 }
 
+// 进程树用只读多行文本框显示，而不是列表框：列表框的滚动条不认系统深色主题，
+// 深色模式下会一直是一条白色粗条；文本框的滚动条由系统按主题绘制。
+// 「选中一行」用整行选区模拟，g_treePids / g_treeLines 与框内文本逐行一一对应。
+// windows.h 以 WIN32_LEAN_AND_MEAN 方式包含，没有带进 richedit.h，下面两个常量按其定义值自行声明：
+// EN_SELCHANGE = 选区变化通知码，ENM_SELCHANGE = 让编辑框发送该通知的事件掩码位
+#define EN_SELCHANGE      0x0702
+#define ENM_SELCHANGE     0x00080000
+static std::vector<DWORD> g_treePids;
+static std::vector<std::wstring> g_treeLines;
+static void SelectTreeLine();   // 定义见下方
+
+// 当前所选行的行号（以选区终点所在行为准）；光标落在末尾空行或列表为空时返回 -1
+static int TreeLineOfCaret()
+{
+    if (!hList || g_treePids.empty()) return -1;
+    DWORD start = 0, end = 0;
+    SendMessageW(hList, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    LRESULT line = SendMessageW(hList, EM_LINEFROMCHAR, (WPARAM)end, 0);
+    if (line < 0 || (size_t)line >= g_treePids.size()) return -1;
+    return (int)line;
+}
+
+// 把当前行整行选中，看起来就和列表框的选中行一样。
+static bool g_treeSelBusy = false;
+static void SelectTreeLine()
+{
+    if (g_treeSelBusy || !hList) return;
+    // 按住鼠标拖动选字时不干预，松手后再对齐到整行
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) return;
+    int line = TreeLineOfCaret();
+    if (line < 0) return;
+    LRESULT start = SendMessageW(hList, EM_LINEINDEX, (WPARAM)line, 0);
+    LRESULT next = SendMessageW(hList, EM_LINEINDEX, (WPARAM)(line + 1), 0);
+    LRESULT len = SendMessageW(hList, WM_GETTEXTLENGTH, 0, 0);
+    LRESULT end = (next > start) ? next - 2 : len;     // -2：去掉行尾的 \r\n
+    if (end < start) end = start;
+    DWORD s = 0, e = 0;
+    SendMessageW(hList, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+    if (s == (DWORD)start && e == (DWORD)end) return;   // 已经是整行，不再重设（避免通知回环）
+    g_treeSelBusy = true;
+    SendMessageW(hList, EM_SETSEL, (WPARAM)start, (LPARAM)end);
+    g_treeSelBusy = false;
+}
+
 static void RefreshTreeUi()
 {
-    SendMessageW(hList, LB_RESETCONTENT, 0, 0);
+    DWORD keepPid = 0;
+    int selLine = TreeLineOfCaret();           // 重建后尽量还原原来选中的那一行
+    if (selLine >= 0) keepPid = g_treePids[selLine];
+
+    g_treePids.clear();
+    g_treeLines.clear();
+    std::wstring text;
     std::vector<ProcInfo> tree = BuildTree(g_targetPid);
     for (const auto& p : tree) {
         wchar_t line[512];
@@ -835,8 +887,23 @@ static void RefreshTreeUi()
             swprintf_s(line, 512, L"%lu  %s  <- 主进程", p.pid, p.name.c_str());
         else
             swprintf_s(line, 512, L"%lu  %s", p.pid, p.name.c_str());
-        LRESULT idx = SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)line);
-        if (idx != LB_ERR) SendMessageW(hList, LB_SETITEMDATA, (WPARAM)idx, (LPARAM)p.pid);
+        text += line;
+        text += L"\r\n";
+        g_treePids.push_back(p.pid);
+        g_treeLines.push_back(line);
+    }
+    SetWindowTextW(hList, text.c_str());       // 会触发 EN_CHANGE，WM_COMMAND 里按 IDC_TREE 排除，不会误触发自动保存
+
+    if (keepPid) {
+        for (size_t i = 0; i < g_treePids.size(); ++i) {
+            if (g_treePids[i] == keepPid) {
+                LRESULT a = SendMessageW(hList, EM_LINEINDEX, (WPARAM)i, 0);
+                LRESULT b = SendMessageW(hList, EM_LINEINDEX, (WPARAM)(i + 1), 0);
+                if (b < a) b = SendMessageW(hList, WM_GETTEXTLENGTH, 0, 0); else b -= 2;
+                SendMessageW(hList, EM_SETSEL, (WPARAM)a, (LPARAM)b);
+                break;
+            }
+        }
     }
     wchar_t txt[160];
     swprintf_s(txt, 160, L"进程树 · %zu 个进程", tree.size());
@@ -846,17 +913,15 @@ static void RefreshTreeUi()
 // 从进程树中移除所选进程：本次绑定期间不再冻结它（主进程不可移除）
 static void RemoveSelectedFromTree()
 {
-    LRESULT idx = SendMessageW(hList, LB_GETCURSEL, 0, 0);
-    if (idx == LB_ERR) { Log(L"请先在进程树列表里选中一个进程，再点「移除所选」。"); return; }
-    DWORD pid = (DWORD)SendMessageW(hList, LB_GETITEMDATA, (WPARAM)idx, 0);
-    if (pid == 0 || pid == (DWORD)LB_ERR) return;
+    int idx = TreeLineOfCaret();
+    if (idx < 0) { Log(L"请先在进程树列表里点选一个进程，再点「移除所选」。"); return; }
+    DWORD pid = g_treePids[idx];
     if (pid == g_targetPid) {
         Log(L"主进程是监控与恢复的锚点，不能单独移除；若要整个放弃这个目标，请点「解除绑定」。");
         return;
     }
 
-    wchar_t line[512] = { 0 };
-    SendMessageW(hList, LB_GETTEXT, (WPARAM)idx, (LPARAM)line);
+    std::wstring line = g_treeLines[idx];   // 刷新会重建 g_treeLines，日志要用，先拷一份
     bool wasExtra = g_extraPids.erase(pid) > 0;   // 准星加入的：从追加名单里摘掉
     if (!wasExtra) g_excludedPids.insert(pid);    // 目标树自带的：加入排除名单
 
@@ -878,7 +943,7 @@ static void RemoveSelectedFromTree()
     }
 
     RefreshTreeUi();
-    Log(L"已从进程树移除 %s，本次绑定期间不再冻结它。", line);
+    Log(L"已从进程树移除 %s，本次绑定期间不再冻结它。", line.c_str());
 }
 
 // 解除绑定：先恢复所有冻结进程，再清空目标与进程树，回到"未捕获"状态
@@ -904,7 +969,9 @@ static void UnbindTarget()
     g_awayTick = 0;
     g_cachedTree.clear();
     g_treeTick = 0;
-    SendMessageW(hList, LB_RESETCONTENT, 0, 0);
+    SetWindowTextW(hList, L"");
+    g_treePids.clear();
+    g_treeLines.clear();
     SetCtrlText(hProc, L"");
     SetCtrlText(hPidEdit, L"");
     SetCtrlText(hTitle, L"");
@@ -1515,7 +1582,7 @@ static void DrawButton(const DRAWITEMSTRUCT* d)
     if (of) SelectObject(d->hDC, of);
 }
 
-// ---------- Fluent 输入框 / 列表框：圆角裁剪 + 悬停/聚焦描边 ----------
+// ---------- Fluent 输入框 / 进程树 / 消息框：圆角裁剪 + 悬停/聚焦描边 ----------
 // 用「差集遮角」代替 SetWindowRgn：region 会把 RoundRect 描边自身也裁掉，
 // 留下方角实色块；这里改为在绘制阶段只把四个角的楔形小块涂成父表面色。
 // 参数 radius 与 FillRoundRect 一致，都是 GDI 的椭圆直径。
@@ -1810,7 +1877,7 @@ static LRESULT CALLBACK FluentCtlProc(HWND h, UINT msg, WPARAM wParam, LPARAM lP
 
     switch (msg) {
     case WM_NCCALCSIZE:
-        // 带滚动条的控件（多行消息框 / 列表框）交回系统计算客户区（含滚动条）。
+        // 带滚动条的控件（进程树 / 多行消息框）交回系统计算客户区（含滚动条）。
         // 其余控件把客户区向内缩 B_CTL：描边环从此属于非客户区，
         // 控件自身的绘制（聚焦背景、选区、光标）永远碰不到描边，杜绝“断边”。
         if (GetWindowLongPtrW(h, GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL))
@@ -1858,6 +1925,9 @@ static LRESULT CALLBACK FluentCtlProc(HWND h, UINT msg, WPARAM wParam, LPARAM lP
         DrawCtlBorder(h);
         return r;
     }
+    case WM_LBUTTONUP:
+        if (h == hList) { CallWindowProcW(old, h, msg, wParam, lParam); SelectTreeLine(); return 0; }
+        break;
     case WM_MOUSEMOVE:
         if (it != g_fluentCtls.end() && !it->second.hovered) {
             it->second.hovered = true;
@@ -2041,9 +2111,12 @@ static void BuildUi(HWND hwnd)
 
     hTreeLabel = MakeStatic(hwnd, L"进程树", L, lblRowY, colW - 104, H_LABEL, g_fontSmall, true);
     hBtnRemove = MakeButton(hwnd, L"移除所选", L + colW - 100, lblRowY - 2, 100, 22, IDC_BTN_REMOVE, false);
-    hList = CreateWindowExW(0, L"LISTBOX", L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_TABSTOP,
+    // 只读多行文本框当列表用（原因见 RefreshTreeUi 上方的说明）；
+    // ENM_SELCHANGE 让选区一变就通知父窗口，父窗口把它对齐成整行选中
+    hList = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         Scale(L), Scale(boxY), Scale(colW), Scale(boxH), hwnd, (HMENU)(INT_PTR)IDC_TREE, g_hInst, nullptr);
+    SendMessageW(hList, EM_SETEVENTMASK, 0, ENM_SELCHANGE);
 
     MakeStatic(hwnd, L"消息", col2L, lblRowY, colW, H_LABEL, g_fontSmall, true);
     hMsg = CreateWindowExW(0, L"EDIT", L"",
@@ -2080,7 +2153,7 @@ static void BuildUi(HWND hwnd)
     MakeStatic(hwnd, L"白名单：系统进程 / 本工具 / Discord / OBS 等绝不冻结 · 配置保存于 %APPDATA%\\GameAutoSuspend",
         L, FOOTER_Y + H_BTN_MAIN + 14, W, H_LABEL, g_fontSmall, true);
 
-    // 字体与 Fluent 外观（列表/消息框在创建处未单独设置，统一在这里处理）
+    // 字体与 Fluent 外观（进程树/消息框在创建处未单独设置，统一在这里处理）
     for (HWND c : { hProc, hPidEdit, hTitle, hManual, hHide, hResumeDelay, hDebounce })
         SendMessageW(c, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
     SendMessageW(hList, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
@@ -2294,8 +2367,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 
     case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX: {
+    case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wParam;
         HWND ctl = (HWND)lParam;
         if (ctl == hStatus) {
@@ -2307,7 +2379,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         bool onCard = (GetPropW(ctl, L"surf") != nullptr);
         SetTextColor(hdc, dim ? g_textDim : g_text);
         if (msg == WM_CTLCOLORSTATIC) {
-            // 只读 EDIT（消息框/进程名/PID/窗口标题）必须用不透明底色：
+            // 只读 EDIT（消息框/进程树/进程名/PID/窗口标题）必须用不透明底色：
             // 若用 TRANSPARENT，控件滚动或重绘时不会擦除旧行，会叠字、残影。
             wchar_t cls[16] = { 0 };
             GetClassNameW(ctl, cls, 16);
@@ -2359,7 +2431,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_PAUSE: ToggleMonitoring(); return 0;
         case IDM_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
         }
-        if (HIWORD(wParam) == EN_CHANGE && !g_loadingUi) SaveSettingsFromUi();
+        // 进程树文本框：选区一变就对齐成整行选中；它的 EN_CHANGE 来自程序自己刷新内容，不触发自动保存
+        if (LOWORD(wParam) == IDC_TREE && HIWORD(wParam) == EN_SELCHANGE) { SelectTreeLine(); return 0; }
+        if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) != IDC_TREE && !g_loadingUi) SaveSettingsFromUi();
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_LAUNCHER) {
             OnCheckboxClick(hChkLauncher);
         }
