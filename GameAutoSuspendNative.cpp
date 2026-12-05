@@ -830,10 +830,8 @@ static bool IsInTree(DWORD pid)
 // 进程树用只读多行文本框显示，而不是列表框：列表框的滚动条不认系统深色主题，
 // 深色模式下会一直是一条白色粗条；文本框的滚动条由系统按主题绘制。
 // 「选中一行」用整行选区模拟，g_treePids / g_treeLines 与框内文本逐行一一对应。
-// windows.h 以 WIN32_LEAN_AND_MEAN 方式包含，没有带进 richedit.h，下面两个常量按其定义值自行声明：
-// EN_SELCHANGE = 选区变化通知码，ENM_SELCHANGE = 让编辑框发送该通知的事件掩码位
-#define EN_SELCHANGE      0x0702
-#define ENM_SELCHANGE     0x00080000
+// 普通 EDIT 不会通知「选区变了」（EN_SELCHANGE 只有富文本框才支持），所以对齐整行的时机
+// 由子类过程把关：鼠标松手（WM_LBUTTONUP）与按键松开（WM_KEYUP）之后各对齐一次。
 static std::vector<DWORD> g_treePids;
 static std::vector<std::wstring> g_treeLines;
 static void SelectTreeLine();   // 定义见下方
@@ -1925,7 +1923,8 @@ static LRESULT CALLBACK FluentCtlProc(HWND h, UINT msg, WPARAM wParam, LPARAM lP
         DrawCtlBorder(h);
         return r;
     }
-    case WM_LBUTTONUP:
+    case WM_LBUTTONUP:   // 鼠标点选 / 拖选结束：对齐到整行
+    case WM_KEYUP:       // 方向键 / Home / End / 翻页键移动光标后：对齐到整行
         if (h == hList) { CallWindowProcW(old, h, msg, wParam, lParam); SelectTreeLine(); return 0; }
         break;
     case WM_MOUSEMOVE:
@@ -2111,12 +2110,10 @@ static void BuildUi(HWND hwnd)
 
     hTreeLabel = MakeStatic(hwnd, L"进程树", L, lblRowY, colW - 104, H_LABEL, g_fontSmall, true);
     hBtnRemove = MakeButton(hwnd, L"移除所选", L + colW - 100, lblRowY - 2, 100, 22, IDC_BTN_REMOVE, false);
-    // 只读多行文本框当列表用（原因见 RefreshTreeUi 上方的说明）；
-    // ENM_SELCHANGE 让选区一变就通知父窗口，父窗口把它对齐成整行选中
+    // 只读多行文本框当列表用（原因见 RefreshTreeUi 上方的说明）
     hList = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         Scale(L), Scale(boxY), Scale(colW), Scale(boxH), hwnd, (HMENU)(INT_PTR)IDC_TREE, g_hInst, nullptr);
-    SendMessageW(hList, EM_SETEVENTMASK, 0, ENM_SELCHANGE);
 
     MakeStatic(hwnd, L"消息", col2L, lblRowY, colW, H_LABEL, g_fontSmall, true);
     hMsg = CreateWindowExW(0, L"EDIT", L"",
@@ -2431,8 +2428,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_PAUSE: ToggleMonitoring(); return 0;
         case IDM_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
         }
-        // 进程树文本框：选区一变就对齐成整行选中；它的 EN_CHANGE 来自程序自己刷新内容，不触发自动保存
-        if (LOWORD(wParam) == IDC_TREE && HIWORD(wParam) == EN_SELCHANGE) { SelectTreeLine(); return 0; }
+        // 进程树文本框的 EN_CHANGE 来自程序自己刷新内容，不触发自动保存
         if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) != IDC_TREE && !g_loadingUi) SaveSettingsFromUi();
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_LAUNCHER) {
             OnCheckboxClick(hChkLauncher);
